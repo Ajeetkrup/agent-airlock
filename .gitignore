@@ -1,0 +1,29 @@
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Local data, SQLite databases, and downloaded ONNX weights
+backend/models/ner/
+backend/data/
+*.db
+*.db*
+*.sqlite
+*.sqlite3
+
+# Frontend build artifacts & dependencies
+apps/playground/node_modules/
+apps/playground/.next/
+apps/playground/out/
+
+# Environment & secrets
+.env
+.env.local
+.env.*.local
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db

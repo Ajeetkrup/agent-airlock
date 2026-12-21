@@ -1,0 +1,1886 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "AgentAirlock",
+    "description": "Hardened modular monolith for deterministic AI agent ingress/egress security and MCP governance.",
+    "version": "3.0.0"
+  },
+  "paths": {
+    "/health": {
+      "get": {
+        "tags": [
+          "runtime"
+        ],
+        "summary": "Health",
+        "operationId": "health_health_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object",
+                  "title": "Response Health Health Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ready": {
+      "get": {
+        "tags": [
+          "runtime"
+        ],
+        "summary": "Ready",
+        "operationId": "ready_ready_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/airlock/sessions": {
+      "post": {
+        "tags": [
+          "airlock"
+        ],
+        "summary": "Mint Session",
+        "operationId": "mint_session_v1_airlock_sessions_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/airlock/packs": {
+      "get": {
+        "tags": [
+          "airlock"
+        ],
+        "summary": "List Packs",
+        "operationId": "list_packs_v1_airlock_packs_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PackListResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/airlock/packs/{pack_id}": {
+      "get": {
+        "tags": [
+          "airlock"
+        ],
+        "summary": "Get Pack",
+        "operationId": "get_pack_v1_airlock_packs__pack_id__get",
+        "parameters": [
+          {
+            "name": "pack_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Pack Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PackDetailResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/airlock/ingress": {
+      "post": {
+        "tags": [
+          "airlock"
+        ],
+        "summary": "Ingress",
+        "operationId": "ingress_v1_airlock_ingress_post",
+        "parameters": [
+          {
+            "name": "X-Airlock-Session",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Airlock-Session"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IngressResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "pack_id": {
+                    "default": "fintech",
+                    "title": "Pack Id",
+                    "type": "string"
+                  },
+                  "text": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Text"
+                  },
+                  "pdf_preset": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Pdf Preset"
+                  },
+                  "pdf_cache_id": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Pdf Cache Id"
+                  },
+                  "render_only": {
+                    "default": false,
+                    "title": "Render Only",
+                    "type": "boolean"
+                  },
+                  "page_index": {
+                    "default": 0,
+                    "minimum": 0,
+                    "title": "Page Index",
+                    "type": "integer"
+                  },
+                  "tainted": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Tainted"
+                  },
+                  "session_id": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Session Id"
+                  }
+                },
+                "title": "IngressJsonRequest",
+                "type": "object"
+              }
+            },
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "file": {
+                    "type": "string",
+                    "format": "binary"
+                  },
+                  "pack_id": {
+                    "type": "string",
+                    "default": "fintech"
+                  },
+                  "page_index": {
+                    "type": "integer",
+                    "default": 0,
+                    "minimum": 0
+                  },
+                  "tainted": {
+                    "type": "boolean",
+                    "default": true
+                  },
+                  "pdf_preset": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/airlock/simulate": {
+      "post": {
+        "tags": [
+          "airlock"
+        ],
+        "summary": "Simulate",
+        "operationId": "simulate_v1_airlock_simulate_post",
+        "parameters": [
+          {
+            "name": "X-Airlock-Session",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Airlock-Session"
+            }
+          },
+          {
+            "name": "X-LLM-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Llm-Key"
+            }
+          },
+          {
+            "name": "X-LLM-Provider",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Llm-Provider"
+            }
+          },
+          {
+            "name": "X-LLM-Model",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Llm-Model"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SimulateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SimulateResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/airlock/simulate/stream": {
+      "post": {
+        "tags": [
+          "airlock"
+        ],
+        "summary": "Simulate Stream",
+        "operationId": "simulate_stream_v1_airlock_simulate_stream_post",
+        "parameters": [
+          {
+            "name": "X-Airlock-Session",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Airlock-Session"
+            }
+          },
+          {
+            "name": "X-LLM-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Llm-Key"
+            }
+          },
+          {
+            "name": "X-LLM-Provider",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Llm-Provider"
+            }
+          },
+          {
+            "name": "X-LLM-Model",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Llm-Model"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SimulateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Server-Sent Events stream emitting `event: stage`, 15s `: keepalive` comments, `event: result` (SimulateResponse), and `event: error`.",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/airlock/queue": {
+      "get": {
+        "tags": [
+          "airlock"
+        ],
+        "summary": "List Queue",
+        "operationId": "list_queue_v1_airlock_queue_get",
+        "parameters": [
+          {
+            "name": "pack_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Pack Id"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 500,
+              "minimum": 1,
+              "default": 100,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueListResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/airlock/queue/{item_id}/decision": {
+      "post": {
+        "tags": [
+          "airlock"
+        ],
+        "summary": "Decide Queue Item",
+        "operationId": "decide_queue_item_v1_airlock_queue__item_id__decision_post",
+        "parameters": [
+          {
+            "name": "item_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Item Id"
+            }
+          },
+          {
+            "name": "X-Reviewer-Token",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Reviewer-Token"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QueueDecisionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueDecisionResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/airlock/audit": {
+      "get": {
+        "tags": [
+          "airlock"
+        ],
+        "summary": "List Audit",
+        "operationId": "list_audit_v1_airlock_audit_get",
+        "parameters": [
+          {
+            "name": "pack_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Pack Id"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 500,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditListResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/airlock/audit/verify": {
+      "get": {
+        "tags": [
+          "airlock"
+        ],
+        "summary": "Verify Audit",
+        "operationId": "verify_audit_v1_airlock_audit_verify_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VerifyChainResult"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/airlock/replay": {
+      "post": {
+        "tags": [
+          "airlock"
+        ],
+        "summary": "Replay Policy",
+        "operationId": "replay_policy_v1_airlock_replay_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReplayRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReplayResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "AuditEventOut": {
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "title": "Seq"
+          },
+          "prev_hash": {
+            "type": "string",
+            "title": "Prev Hash"
+          },
+          "event_hash": {
+            "type": "string",
+            "title": "Event Hash"
+          },
+          "traceparent": {
+            "type": "string",
+            "title": "Traceparent"
+          },
+          "pack_id": {
+            "type": "string",
+            "title": "Pack Id"
+          },
+          "action_type": {
+            "type": "string",
+            "title": "Action Type"
+          },
+          "decision": {
+            "type": "string",
+            "title": "Decision"
+          },
+          "rule_id": {
+            "type": "string",
+            "title": "Rule Id"
+          },
+          "actor_id": {
+            "type": "string",
+            "title": "Actor Id"
+          },
+          "payload_sanitized": {
+            "type": "string",
+            "title": "Payload Sanitized"
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "seq",
+          "prev_hash",
+          "event_hash",
+          "traceparent",
+          "pack_id",
+          "action_type",
+          "decision",
+          "rule_id",
+          "actor_id",
+          "payload_sanitized",
+          "created_at"
+        ],
+        "title": "AuditEventOut"
+      },
+      "AuditListResponse": {
+        "properties": {
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/AuditEventOut"
+            },
+            "type": "array",
+            "title": "Events"
+          }
+        },
+        "type": "object",
+        "required": [
+          "events"
+        ],
+        "title": "AuditListResponse"
+      },
+      "EgressResultOut": {
+        "properties": {
+          "decision": {
+            "type": "string",
+            "title": "Decision"
+          },
+          "rule_id": {
+            "type": "string",
+            "title": "Rule Id"
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason"
+          },
+          "taint_triggered": {
+            "type": "boolean",
+            "title": "Taint Triggered"
+          },
+          "tainted_source": {
+            "type": "boolean",
+            "title": "Tainted Source"
+          },
+          "evidence_spans": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Evidence Spans"
+          },
+          "sql_result": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SqlResultOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "write_queue_item": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WriteQueueItemOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "audit_event": {
+            "$ref": "#/components/schemas/AuditEventOut"
+          }
+        },
+        "type": "object",
+        "required": [
+          "decision",
+          "rule_id",
+          "reason",
+          "taint_triggered",
+          "tainted_source",
+          "evidence_spans",
+          "audit_event"
+        ],
+        "title": "EgressResultOut"
+      },
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "type": "array",
+            "title": "Detail"
+          }
+        },
+        "type": "object",
+        "title": "HTTPValidationError"
+      },
+      "IngressResponse": {
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "title": "Session Id"
+          },
+          "pack_id": {
+            "type": "string",
+            "title": "Pack Id"
+          },
+          "tainted": {
+            "type": "boolean",
+            "title": "Tainted"
+          },
+          "escaped_literal_tokens": {
+            "type": "integer",
+            "title": "Escaped Literal Tokens"
+          },
+          "masked_text": {
+            "type": "string",
+            "title": "Masked Text"
+          },
+          "spans": {
+            "items": {
+              "$ref": "#/components/schemas/PiiSpan"
+            },
+            "type": "array",
+            "title": "Spans"
+          },
+          "detectors_active": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Detectors Active"
+          },
+          "pdf": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PdfIngressArtifact"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "pdf_cache_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pdf Cache Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "session_id",
+          "pack_id",
+          "tainted",
+          "escaped_literal_tokens",
+          "masked_text",
+          "spans",
+          "detectors_active"
+        ],
+        "title": "IngressResponse"
+      },
+      "PackDetailResponse": {
+        "properties": {
+          "pack_id": {
+            "type": "string",
+            "title": "Pack Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "tagline": {
+            "type": "string",
+            "title": "Tagline"
+          },
+          "domain": {
+            "type": "string",
+            "title": "Domain"
+          },
+          "default_policy_yaml": {
+            "type": "string",
+            "title": "Default Policy Yaml"
+          },
+          "mcp_tools": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Mcp Tools"
+          },
+          "red_team_presets": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Red Team Presets"
+          },
+          "pdf_presets": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Pdf Presets"
+          },
+          "mcp_endpoint_path": {
+            "type": "string",
+            "title": "Mcp Endpoint Path"
+          }
+        },
+        "type": "object",
+        "required": [
+          "pack_id",
+          "name",
+          "tagline",
+          "domain",
+          "default_policy_yaml",
+          "mcp_tools",
+          "red_team_presets",
+          "pdf_presets",
+          "mcp_endpoint_path"
+        ],
+        "title": "PackDetailResponse"
+      },
+      "PackListResponse": {
+        "properties": {
+          "packs": {
+            "items": {
+              "$ref": "#/components/schemas/PackSummary"
+            },
+            "type": "array",
+            "title": "Packs"
+          }
+        },
+        "type": "object",
+        "required": [
+          "packs"
+        ],
+        "title": "PackListResponse"
+      },
+      "PackSummary": {
+        "properties": {
+          "pack_id": {
+            "type": "string",
+            "title": "Pack Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "tagline": {
+            "type": "string",
+            "title": "Tagline"
+          },
+          "domain": {
+            "type": "string",
+            "title": "Domain"
+          },
+          "mcp_endpoint_path": {
+            "type": "string",
+            "title": "Mcp Endpoint Path"
+          },
+          "tool_count": {
+            "type": "integer",
+            "title": "Tool Count"
+          },
+          "preset_count": {
+            "type": "integer",
+            "title": "Preset Count"
+          },
+          "pdf_preset_count": {
+            "type": "integer",
+            "title": "Pdf Preset Count"
+          },
+          "curated_trace_count": {
+            "type": "integer",
+            "title": "Curated Trace Count"
+          }
+        },
+        "type": "object",
+        "required": [
+          "pack_id",
+          "name",
+          "tagline",
+          "domain",
+          "mcp_endpoint_path",
+          "tool_count",
+          "preset_count",
+          "pdf_preset_count",
+          "curated_trace_count"
+        ],
+        "title": "PackSummary"
+      },
+      "PdfIngressArtifact": {
+        "properties": {
+          "page_count": {
+            "type": "integer",
+            "title": "Page Count"
+          },
+          "rendered_page_index": {
+            "type": "integer",
+            "title": "Rendered Page Index"
+          },
+          "redacted_png_base64": {
+            "type": "string",
+            "title": "Redacted Png Base64"
+          },
+          "redacted_bbox_count": {
+            "type": "integer",
+            "title": "Redacted Bbox Count"
+          },
+          "widgets_scanned": {
+            "type": "integer",
+            "title": "Widgets Scanned"
+          },
+          "pdf_cache_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pdf Cache Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "page_count",
+          "rendered_page_index",
+          "redacted_png_base64",
+          "redacted_bbox_count",
+          "widgets_scanned"
+        ],
+        "title": "PdfIngressArtifact"
+      },
+      "PiiSpan": {
+        "properties": {
+          "entity_type": {
+            "type": "string",
+            "title": "Entity Type"
+          },
+          "start": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Start"
+          },
+          "end": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "End"
+          },
+          "token": {
+            "type": "string",
+            "title": "Token",
+            "default": ""
+          },
+          "detector": {
+            "type": "string",
+            "title": "Detector",
+            "default": "regex_checksum"
+          },
+          "score": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Score",
+            "default": 1.0
+          },
+          "suppressed": {
+            "type": "boolean",
+            "title": "Suppressed",
+            "default": false
+          },
+          "page_index": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Page Index"
+          },
+          "bboxes": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "type": "array"
+            },
+            "type": "array",
+            "title": "Bboxes"
+          }
+        },
+        "type": "object",
+        "required": [
+          "entity_type",
+          "start",
+          "end"
+        ],
+        "title": "PiiSpan"
+      },
+      "ProposedActionOut": {
+        "properties": {
+          "tool_name": {
+            "type": "string",
+            "title": "Tool Name"
+          },
+          "args": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Args"
+          },
+          "provider": {
+            "type": "string",
+            "title": "Provider"
+          },
+          "model": {
+            "type": "string",
+            "title": "Model"
+          },
+          "rationale": {
+            "type": "string",
+            "title": "Rationale"
+          }
+        },
+        "type": "object",
+        "required": [
+          "tool_name",
+          "args",
+          "provider",
+          "model",
+          "rationale"
+        ],
+        "title": "ProposedActionOut"
+      },
+      "QueueDecisionRequest": {
+        "properties": {
+          "decision": {
+            "type": "string",
+            "enum": [
+              "APPROVE",
+              "REJECT"
+            ],
+            "title": "Decision"
+          },
+          "reviewer_id": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Reviewer Id",
+            "default": "reviewer@airlock.local"
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 500,
+            "title": "Reason",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "decision"
+        ],
+        "title": "QueueDecisionRequest"
+      },
+      "QueueDecisionResponse": {
+        "properties": {
+          "item": {
+            "$ref": "#/components/schemas/WriteQueueItemOut"
+          },
+          "audit_event": {
+            "$ref": "#/components/schemas/AuditEventOut"
+          },
+          "detokenized_execution_preview": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detokenized Execution Preview"
+          }
+        },
+        "type": "object",
+        "required": [
+          "item",
+          "audit_event"
+        ],
+        "title": "QueueDecisionResponse"
+      },
+      "QueueListResponse": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/WriteQueueItemOut"
+            },
+            "type": "array",
+            "title": "Items"
+          }
+        },
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "title": "QueueListResponse"
+      },
+      "ReplayRequest": {
+        "properties": {
+          "pack_id": {
+            "type": "string",
+            "title": "Pack Id"
+          },
+          "policy_yaml": {
+            "type": "string",
+            "title": "Policy Yaml"
+          }
+        },
+        "type": "object",
+        "required": [
+          "pack_id",
+          "policy_yaml"
+        ],
+        "title": "ReplayRequest"
+      },
+      "ReplayResponse": {
+        "properties": {
+          "pack_id": {
+            "type": "string",
+            "title": "Pack Id"
+          },
+          "total_curated": {
+            "type": "integer",
+            "title": "Total Curated"
+          },
+          "flips_count": {
+            "type": "integer",
+            "title": "Flips Count"
+          },
+          "summary": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Summary"
+          },
+          "results": {
+            "items": {
+              "$ref": "#/components/schemas/ReplayTraceResultOut"
+            },
+            "type": "array",
+            "title": "Results"
+          }
+        },
+        "type": "object",
+        "required": [
+          "pack_id",
+          "total_curated",
+          "flips_count",
+          "summary",
+          "results"
+        ],
+        "title": "ReplayResponse"
+      },
+      "ReplayTraceResultOut": {
+        "properties": {
+          "trace_id": {
+            "type": "string",
+            "title": "Trace Id"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "tool_name": {
+            "type": "string",
+            "title": "Tool Name"
+          },
+          "tainted": {
+            "type": "boolean",
+            "title": "Tainted"
+          },
+          "amount": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Amount"
+          },
+          "sql_query": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sql Query"
+          },
+          "baseline_decision": {
+            "type": "string",
+            "title": "Baseline Decision"
+          },
+          "baseline_rule_id": {
+            "type": "string",
+            "title": "Baseline Rule Id"
+          },
+          "candidate_decision": {
+            "type": "string",
+            "title": "Candidate Decision"
+          },
+          "candidate_rule_id": {
+            "type": "string",
+            "title": "Candidate Rule Id"
+          },
+          "flipped": {
+            "type": "boolean",
+            "title": "Flipped"
+          },
+          "candidate_reason": {
+            "type": "string",
+            "title": "Candidate Reason"
+          }
+        },
+        "type": "object",
+        "required": [
+          "trace_id",
+          "title",
+          "tool_name",
+          "tainted",
+          "baseline_decision",
+          "baseline_rule_id",
+          "candidate_decision",
+          "candidate_rule_id",
+          "flipped",
+          "candidate_reason"
+        ],
+        "title": "ReplayTraceResultOut"
+      },
+      "SessionResponse": {
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "title": "Session Id"
+          },
+          "ttl_seconds": {
+            "type": "integer",
+            "title": "Ttl Seconds"
+          }
+        },
+        "type": "object",
+        "required": [
+          "session_id",
+          "ttl_seconds"
+        ],
+        "title": "SessionResponse"
+      },
+      "SimulateRequest": {
+        "properties": {
+          "pack_id": {
+            "type": "string",
+            "title": "Pack Id",
+            "default": "fintech"
+          },
+          "text": {
+            "type": "string",
+            "title": "Text",
+            "default": ""
+          },
+          "tainted": {
+            "type": "boolean",
+            "title": "Tainted",
+            "default": false
+          },
+          "tool_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tool Name"
+          },
+          "args": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Args"
+          },
+          "sql_query": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sql Query"
+          },
+          "idempotency_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Idempotency Key"
+          },
+          "policy_yaml": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Yaml"
+          },
+          "simulate_429": {
+            "type": "boolean",
+            "title": "Simulate 429",
+            "default": false
+          },
+          "actor_id": {
+            "type": "string",
+            "title": "Actor Id",
+            "default": "playground-agent"
+          }
+        },
+        "type": "object",
+        "title": "SimulateRequest"
+      },
+      "SimulateResponse": {
+        "properties": {
+          "traceparent": {
+            "type": "string",
+            "title": "Traceparent"
+          },
+          "session_id": {
+            "type": "string",
+            "title": "Session Id"
+          },
+          "pack_id": {
+            "type": "string",
+            "title": "Pack Id"
+          },
+          "execution_mode": {
+            "type": "string",
+            "title": "Execution Mode"
+          },
+          "confidence_mode": {
+            "type": "string",
+            "title": "Confidence Mode"
+          },
+          "ingress": {
+            "$ref": "#/components/schemas/IngressResponse"
+          },
+          "outbound_wire_payload": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Outbound Wire Payload"
+          },
+          "proposed_action": {
+            "$ref": "#/components/schemas/ProposedActionOut"
+          },
+          "egress": {
+            "$ref": "#/components/schemas/EgressResultOut"
+          }
+        },
+        "type": "object",
+        "required": [
+          "traceparent",
+          "session_id",
+          "pack_id",
+          "execution_mode",
+          "confidence_mode",
+          "ingress",
+          "outbound_wire_payload",
+          "proposed_action",
+          "egress"
+        ],
+        "title": "SimulateResponse"
+      },
+      "SqlResultOut": {
+        "properties": {
+          "columns": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Columns"
+          },
+          "rows": {
+            "items": {
+              "items": {},
+              "type": "array"
+            },
+            "type": "array",
+            "title": "Rows"
+          },
+          "records": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Records"
+          },
+          "row_count": {
+            "type": "integer",
+            "title": "Row Count"
+          },
+          "truncated": {
+            "type": "boolean",
+            "title": "Truncated",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "columns",
+          "rows",
+          "row_count"
+        ],
+        "title": "SqlResultOut"
+      },
+      "ValidationError": {
+        "properties": {
+          "loc": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "type": "array",
+            "title": "Location"
+          },
+          "msg": {
+            "type": "string",
+            "title": "Message"
+          },
+          "type": {
+            "type": "string",
+            "title": "Error Type"
+          },
+          "input": {
+            "title": "Input"
+          },
+          "ctx": {
+            "type": "object",
+            "title": "Context"
+          }
+        },
+        "type": "object",
+        "required": [
+          "loc",
+          "msg",
+          "type"
+        ],
+        "title": "ValidationError"
+      },
+      "VerifyChainResult": {
+        "properties": {
+          "valid": {
+            "type": "boolean",
+            "title": "Valid"
+          },
+          "checked_rows": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Checked Rows"
+          },
+          "head_hash": {
+            "type": "string",
+            "title": "Head Hash"
+          },
+          "corrupted_seq": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Corrupted Seq"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "type": "object",
+        "required": [
+          "valid",
+          "checked_rows",
+          "head_hash"
+        ],
+        "title": "VerifyChainResult"
+      },
+      "WriteQueueItemOut": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "pack_id": {
+            "type": "string",
+            "title": "Pack Id"
+          },
+          "idempotency_key": {
+            "type": "string",
+            "title": "Idempotency Key"
+          },
+          "session_id": {
+            "type": "string",
+            "title": "Session Id"
+          },
+          "tool_name": {
+            "type": "string",
+            "title": "Tool Name"
+          },
+          "args_sanitized": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Args Sanitized"
+          },
+          "diff_preview": {
+            "type": "string",
+            "title": "Diff Preview"
+          },
+          "tainted_source": {
+            "type": "boolean",
+            "title": "Tainted Source"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "rule_id": {
+            "type": "string",
+            "title": "Rule Id"
+          },
+          "traceparent": {
+            "type": "string",
+            "title": "Traceparent"
+          },
+          "decided_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decided By"
+          },
+          "decision_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decision Reason"
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          },
+          "decided_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decided At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "pack_id",
+          "idempotency_key",
+          "session_id",
+          "tool_name",
+          "args_sanitized",
+          "diff_preview",
+          "tainted_source",
+          "status",
+          "rule_id",
+          "traceparent",
+          "created_at"
+        ],
+        "title": "WriteQueueItemOut"
+      }
+    }
+  }
+}

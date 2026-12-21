@@ -1,0 +1,12 @@
+.venv/
+models/
+data/
+*.db*
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.ruff_cache/
+tests/
+.env*
+.git/
