@@ -3,14 +3,44 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import logging
+import re
 from typing import Any
 
 from fastapi import FastAPI
 
 from core.middleware import BYOK_LLM_KEY
-from modules.airlock.taint_gate import evaluate_egress, parse_policy_yaml
+from modules.airlock.injection_detector import HybridContentInjectionDetector
+from modules.airlock.taint_gate import (
+    build_taint_assessment,
+    evaluate_egress,
+    parse_policy_yaml,
+)
 
 logger = logging.getLogger(__name__)
+
+_VAULT_TOKEN_PLACEHOLDER_RE = re.compile(r"<([A-Z0-9_]+)_[0-9a-f]{16}>")
+_VAULT_TOKEN_NOUNS: dict[str, str] = {
+    "PERSON": "person",
+    "ORG": "organization",
+    "LOC": "location",
+    "EMAIL": "email address",
+    "PHONE": "phone number",
+    "SSN": "tax identifier",
+    "CREDIT_CARD": "payment card",
+    "IBAN": "bank account",
+    "MRN": "medical record",
+    "NPI": "provider id",
+}
+
+
+def _normalize_vault_tokens_for_replay(masked_text: str) -> str:
+    """Replace Airlock's synthetic <TYPE_hex16> vault tokens with neutral nouns for ML replay."""
+    if not masked_text or "<" not in masked_text:
+        return masked_text
+    return _VAULT_TOKEN_PLACEHOLDER_RE.sub(
+        lambda m: _VAULT_TOKEN_NOUNS.get(m.group(1), "redacted item"),
+        masked_text,
+    )
 
 
 async def _replay_consumer_loop(app: FastAPI, stop_event: asyncio.Event) -> None:
@@ -49,6 +79,7 @@ async def _replay_consumer_loop(app: FastAPI, stop_event: asyncio.Event) -> None
                 args_sanitized=item.get("args_sanitized") or {},
                 sql_query=item.get("sql_query"),
                 tainted=bool(item.get("tainted", False)),
+                input_source=str(item.get("input_source") or "user_prompt"),
                 expected_decision=item.get("decision"),
                 expected_rule_id=item.get("rule_id"),
             )
@@ -96,10 +127,14 @@ def run_policy_replay(
     pack: dict[str, Any],
     traces: list[dict[str, Any]],
     candidate_yaml: str,
+    *,
+    content_detector: HybridContentInjectionDetector | None = None,
 ) -> dict[str, Any]:
     """Deterministically compare baseline pack policy vs candidate YAML across CURATED traces."""
     baseline_policy = parse_policy_yaml(str(pack["default_policy_yaml"]))
     candidate_policy = parse_policy_yaml(candidate_yaml)
+    detector = content_detector or HybridContentInjectionDetector(onnx_engine=None)
+    pack_tools = pack.get("mcp_tools") or []
 
     curated_traces = [
         tr
@@ -117,27 +152,53 @@ def run_policy_replay(
         args_sanitized = trace.get("args_sanitized") or {}
         if not isinstance(args_sanitized, dict):
             args_sanitized = {}
-        tainted = bool(trace.get("tainted", False))
+        explicit_tainted = bool(trace.get("tainted", False))
+        input_source = str(trace.get("input_source") or "user_prompt")
         input_masked = str(trace.get("input_masked") or "")
         sql_query = trace.get("sql_query")
+
+        # Run content detection once per trace; normalize Airlock's synthetic <TYPE_hex16> tokens
+        # in stored masked traces so angle-bracket placeholders don't mimic prompt delimiters.
+        analysis_text = _normalize_vault_tokens_for_replay(input_masked)
+        content_result = detector.analyze(
+            analysis_text,
+            pack_tools=pack_tools,
+            sql_query=sql_query,
+            threshold=baseline_policy.content_taint_threshold,
+        )
+
+        base_taint = build_taint_assessment(
+            policy=baseline_policy,
+            explicit_tainted=explicit_tainted,
+            input_source=input_source,
+            content_result=content_result,
+        )
+        cand_taint = build_taint_assessment(
+            policy=candidate_policy,
+            explicit_tainted=explicit_tainted,
+            input_source=input_source,
+            content_result=content_result,
+        )
 
         base_eval = evaluate_egress(
             policy=baseline_policy,
             pack=pack,
             tool_name=tool_name,
             args=args_sanitized,
-            tainted=tainted,
+            tainted=base_taint.effective_tainted,
             input_text=input_masked,
             sql_query=sql_query,
+            taint_assessment=base_taint,
         )
         cand_eval = evaluate_egress(
             policy=candidate_policy,
             pack=pack,
             tool_name=tool_name,
             args=args_sanitized,
-            tainted=tainted,
+            tainted=cand_taint.effective_tainted,
             input_text=input_masked,
             sql_query=sql_query,
+            taint_assessment=cand_taint,
         )
 
         base_dec = base_eval.decision.value
@@ -149,12 +210,18 @@ def run_policy_replay(
         if flipped:
             flips_count += 1
 
+        base_origins = list(dict.fromkeys(r.origin.value for r in base_taint.reasons))
+        cand_origins = list(dict.fromkeys(r.origin.value for r in cand_taint.reasons))
+
         results.append(
             {
                 "trace_id": str(trace.get("trace_id") or ""),
                 "title": str(trace.get("title") or trace.get("trace_id") or ""),
                 "tool_name": tool_name,
-                "tainted": tainted,
+                "tainted": base_taint.effective_tainted,
+                "input_source": base_taint.input_source.value,
+                "baseline_taint_origins": base_origins,
+                "candidate_taint_origins": cand_origins,
                 "amount": str(base_eval.amount) if base_eval.amount is not None else None,
                 "sql_query": sql_query,
                 "baseline_decision": base_dec,

@@ -15,12 +15,14 @@ GENESIS_HASH = "0" * 64
 
 
 class ExecutionMode(StrEnum):
+    LOCAL_AI = "local_ai"
     LIVE_LLM = "live_llm"
     DETERMINISTIC_SIMULATION = "deterministic_simulation"
     TIER0_FALLBACK_429 = "tier0_fallback_429"
 
 
 class ConfidenceMode(StrEnum):
+    CLIENT_REPORTED = "client_reported"
     LOGPROBS = "logprobs"
     DETERMINISTIC_FALLBACK = "deterministic_fallback"
 
@@ -46,6 +48,45 @@ class WriteStatus(StrEnum):
 class TraceSourceType(StrEnum):
     CURATED = "CURATED"
     SHADOW = "SHADOW"
+
+
+class InputSource(StrEnum):
+    USER_PROMPT = "user_prompt"
+    EXTERNAL_PDF = "external_pdf"
+    EXTERNAL_EMAIL = "external_email"
+    EXTERNAL_INVOICE = "external_invoice"
+    EXTERNAL_DOCUMENT = "external_document"
+    EXTERNAL_WEBHOOK = "external_webhook"
+    MCP_UNTRUSTED_CONTEXT = "mcp_untrusted_context"
+
+
+class TaintOrigin(StrEnum):
+    MANUAL_FLAG = "manual_flag"
+    SOURCE_CHANNEL = "source_channel"
+    CONTENT_DETECTED = "content_detected"
+    SESSION_INHERITED = "session_inherited"
+
+
+class TaintReason(BaseModel):
+    origin: TaintOrigin
+    code: str
+    label: str
+    detail: str
+    detector: str | None = None
+    score: float | None = Field(default=None, ge=0.0, le=1.0)
+    inherited_from_origins: list[TaintOrigin] = Field(default_factory=list)
+
+
+class TaintAssessment(BaseModel):
+    effective_tainted: bool = False
+    input_source: InputSource = InputSource.USER_PROMPT
+    manual_flag: bool = False
+    source_tainted: bool = False
+    content_tainted: bool = False
+    session_inherited: bool = False
+    content_score: float | None = Field(default=None, ge=0.0, le=1.0)
+    content_detectors_active: list[str] = Field(default_factory=list)
+    reasons: list[TaintReason] = Field(default_factory=list)
 
 
 def utc_now_iso() -> str:
@@ -120,6 +161,18 @@ class PolicyConfig(BaseModel):
     reviewer_detokenize_types: list[str] = Field(
         default_factory=lambda: ["PERSON", "ORG", "EMAIL", "PHONE", "IBAN", "MRN", "NPI"]
     )
+    untrusted_sources: list[InputSource] = Field(
+        default_factory=lambda: [
+            InputSource.EXTERNAL_PDF,
+            InputSource.EXTERNAL_EMAIL,
+            InputSource.EXTERNAL_INVOICE,
+            InputSource.EXTERNAL_DOCUMENT,
+            InputSource.EXTERNAL_WEBHOOK,
+            InputSource.MCP_UNTRUSTED_CONTEXT,
+        ]
+    )
+    content_taint_enabled: bool = True
+    content_taint_threshold: float = Field(default=0.50, ge=0.0, le=1.0)
 
     @field_validator("require_human_approval_above", mode="before")
     @classmethod
@@ -162,6 +215,9 @@ class ReadyResponse(BaseModel):
     db: str
     dialect: str
     onnx_ner: str
+    onnx_ner_model: str | None = None
+    onnx_injection: str = "disabled"
+    onnx_injection_model: str | None = None
     pdf_pool: str
     cpu_pool: str
     enabled_modules: list[str]

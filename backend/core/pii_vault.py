@@ -10,11 +10,12 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import dataclass
-from typing import Literal, Protocol, runtime_checkable
+from dataclasses import dataclass, field
+from typing import Any, Literal, Protocol, runtime_checkable
 
 _LITERAL_TOKEN_RE = re.compile(r"<([A-Z0-9_]+_[0-9a-fA-F]{4,32})>")
 _VAULT_TOKEN_RE = re.compile(r"<([A-Z0-9_]+_[0-9a-f]{16})>")
+_MAX_TAINT_HISTORY_PER_SESSION = 20
 
 
 class VaultSessionError(Exception):
@@ -43,6 +44,7 @@ class _VaultSession:
     token_to_entry: OrderedDict[str, _VaultEntry]
     value_key_to_token: dict[tuple[str, str], str]
     tainted: bool = False
+    taint_history: list[dict[str, Any]] = field(default_factory=list)
 
 
 @runtime_checkable
@@ -68,8 +70,15 @@ class PiiVaultProtocol(Protocol):
         require_live_tokens: bool = False,
     ) -> str: ...
     def expire_session(self, session_id: str) -> None: ...
-    def mark_session_tainted(self, session_id: str) -> None: ...
+    def mark_session_tainted(
+        self,
+        session_id: str,
+        *,
+        reasons: list[dict[str, Any]] | None = None,
+        request_key: str | None = None,
+    ) -> None: ...
     def is_session_tainted(self, session_id: str) -> bool: ...
+    def get_session_taint_history(self, session_id: str) -> list[dict[str, Any]]: ...
     def session_remaining_ttl(self, session_id: str) -> float | None: ...
     def register_eviction_callback(self, callback: Callable[[str], None]) -> None: ...
 
@@ -283,18 +292,90 @@ class InMemoryPiiVault:
                 self._mcp_bindings.pop(mcp_id, None)
         self._notify_evicted([session_id])
 
-    def mark_session_tainted(self, session_id: str) -> None:
-        """Mark a live PII Vault session as tainted (automatically expires with session TTL)."""
+    @staticmethod
+    def _sanitize_taint_reason(
+        reason: dict[str, Any],
+        *,
+        request_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Store strictly non-PII provenance metadata in RAM session taint history."""
+        entry: dict[str, Any] = {
+            "origin": str(reason.get("origin") or "manual_flag"),
+            "code": str(reason.get("code") or "SESSION_TAINTED")[:64],
+            "label": str(reason.get("label") or "Untrusted input")[:96],
+            "detail": str(reason.get("detail") or "")[:240],
+        }
+        if reason.get("detector") is not None:
+            entry["detector"] = str(reason["detector"])[:64]
+        if reason.get("score") is not None:
+            try:
+                entry["score"] = round(float(reason["score"]), 4)
+            except (TypeError, ValueError):
+                pass
+        if reason.get("input_source") is not None:
+            entry["input_source"] = str(reason["input_source"])[:64]
+        if request_key:
+            entry["request_key"] = request_key
+        return entry
+
+    def mark_session_tainted(
+        self,
+        session_id: str,
+        *,
+        reasons: list[dict[str, Any]] | None = None,
+        request_key: str | None = None,
+    ) -> None:
+        """Mark a live PII Vault session as tainted and record sanitized provenance (TTL-bound)."""
+        clean_key = request_key.strip()[:128] if isinstance(request_key, str) and request_key.strip() else None
         evicted: list[str] = []
         try:
             with self._lock:
                 session, evicted = self._get_live_session_locked(session_id)
                 session.tainted = True
+                raw_reasons = list(reasons or [])
+                if not raw_reasons:
+                    raw_reasons = [
+                        {
+                            "origin": "manual_flag",
+                            "code": "MANUAL_UNTRUSTED_FLAG",
+                            "label": "Manual flag",
+                            "detail": "Marked untrusted manually via request flag.",
+                        }
+                    ]
+                for item in raw_reasons:
+                    if not isinstance(item, dict):
+                        continue
+                    sanitized = self._sanitize_taint_reason(item, request_key=clean_key)
+                    if clean_key is not None and any(
+                        existing.get("request_key") == clean_key
+                        and existing.get("origin") == sanitized["origin"]
+                        and existing.get("code") == sanitized["code"]
+                        for existing in session.taint_history
+                    ):
+                        continue
+                    session.taint_history.append(sanitized)
+                if len(session.taint_history) > _MAX_TAINT_HISTORY_PER_SESSION:
+                    session.taint_history = session.taint_history[-_MAX_TAINT_HISTORY_PER_SESSION:]
         except Exception as exc:
             evicted = getattr(exc, "_evicted_sessions", evicted)
             self._notify_evicted(evicted)
             raise
         self._notify_evicted(evicted)
+
+    def get_session_taint_history(self, session_id: str) -> list[dict[str, Any]]:
+        """Return a copy of sanitized taint provenance records for a live session."""
+        if not session_id:
+            return []
+        with self._lock:
+            evicted = self._prune_expired_locked()
+            session = self._sessions.get(session_id)
+            if session is None:
+                history: list[dict[str, Any]] = []
+            else:
+                self._sessions.move_to_end(session_id)
+                history = [dict(entry) for entry in session.taint_history]
+        self._notify_evicted(evicted)
+        return history
 
     def is_session_tainted(self, session_id: str) -> bool:
         """Return True if ``session_id`` is live and marked tainted; False otherwise."""

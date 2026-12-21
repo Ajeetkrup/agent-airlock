@@ -44,9 +44,31 @@ _PHONE_INTL_RE = re.compile(
 _NER_LABEL_MAP = {
     "PER": "PERSON",
     "PERSON": "PERSON",
+    "GIVEN_NAME": "PERSON",
+    "FIRST_NAME": "PERSON",
+    "FIRSTNAME": "PERSON",
+    "SURNAME": "PERSON",
+    "LAST_NAME": "PERSON",
+    "LASTNAME": "PERSON",
     "ORG": "ORG",
+    "ORGANIZATION": "ORG",
+    "COMPANY_NAME": "ORG",
+    "COMPANYNAME": "ORG",
     "LOC": "LOC",
+    "LOCATION": "LOC",
+    "CITY": "LOC",
+    "STATE": "LOC",
+    "COUNTRY": "LOC",
+    "STREET_ADDRESS": "LOC",
+    "STREET_NAME": "LOC",
+    "SECONDARY_ADDRESS": "LOC",
+    "ADDRESS": "LOC",
 }
+
+_BYTE_TOKEN_RE = re.compile(r"^<0x([0-9A-Fa-f]{2})>$")
+_SPECIAL_TOKENS = frozenset(
+    {"[CLS]", "[SEP]", "[PAD]", "[UNK]", "<bos>", "<eos>", "<pad>", "<unk>", "<s>", "</s>"}
+)
 
 _ENTITY_PRIORITY = {
     "CREDIT_CARD": 3,
@@ -351,6 +373,118 @@ def _is_ascii_latin(ch: str) -> bool:
     return ("A" <= ch <= "Z") or ("a" <= ch <= "z")
 
 
+def _is_non_cjk_alnum(ch: str) -> bool:
+    return ch.isalnum() and not _is_cjk_char(ch)
+
+
+def _resolve_special_affixes(tokenizer: Any, cfg: dict[str, Any]) -> tuple[list[int], list[int]]:
+    """Determine exact prefix/suffix special token IDs matching the tokenizer's post-processor."""
+    try:
+        probe_body = [int(i) for i in tokenizer.encode("hello", add_special_tokens=False).ids]
+        probe_full = [int(i) for i in tokenizer.encode("hello", add_special_tokens=True).ids]
+        if probe_body and len(probe_full) >= len(probe_body):
+            body_len = len(probe_body)
+            for idx in range(len(probe_full) - body_len + 1):
+                if probe_full[idx : idx + body_len] == probe_body:
+                    return probe_full[:idx], probe_full[idx + body_len :]
+    except Exception:
+        pass
+
+    bos_id = cfg.get("bos_token_id")
+    cls_id = cfg.get("cls_token_id")
+    eos_id = cfg.get("eos_token_id")
+    sep_id = cfg.get("sep_token_id")
+    start_id = bos_id if bos_id is not None else cls_id
+    end_id = eos_id if eos_id is not None else sep_id
+    prefix = [int(start_id)] if start_id is not None else [101]
+    suffix = [int(end_id)] if end_id is not None else [102]
+    return prefix, suffix
+
+
+def _align_sentencepiece_offsets(text: str, tokens: list[str]) -> list[tuple[int, int]]:
+    """Deterministically align SentencePiece Metaspace (▁) and UTF-8 <0xXX> byte tokens to offsets."""
+    offsets: list[tuple[int, int]] = []
+    n = len(text)
+    num_tokens = len(tokens)
+    cursor = 0
+    idx = 0
+
+    while idx < num_tokens:
+        tok = tokens[idx]
+        if not tok or tok in _SPECIAL_TOKENS:
+            offsets.append((0, 0))
+            idx += 1
+            continue
+
+        byte_match = _BYTE_TOKEN_RE.match(tok)
+        if byte_match is not None:
+            byte_vals = [int(byte_match.group(1), 16)]
+            run_len = 1
+            matched_span: tuple[int, int] | None = None
+            while idx + run_len <= num_tokens:
+                try:
+                    decoded = bytes(byte_vals).decode("utf-8")
+                except UnicodeDecodeError:
+                    if idx + run_len >= num_tokens:
+                        break
+                    next_match = _BYTE_TOKEN_RE.match(tokens[idx + run_len])
+                    if next_match is None:
+                        break
+                    byte_vals.append(int(next_match.group(1), 16))
+                    run_len += 1
+                    continue
+                if decoded:
+                    matched_span = _find_piece_in_window(
+                        text, decoded, cursor, min(n, cursor + max(32, len(decoded) * 4))
+                    )
+                break
+
+            if matched_span is not None:
+                offsets.extend([matched_span] * run_len)
+                cursor = matched_span[1]
+            else:
+                offsets.extend([(cursor, cursor)] * run_len)
+            idx += run_len
+            continue
+
+        has_metaspace = tok.startswith("\u2581")
+        piece = tok.replace("\u2581", " ")
+        if has_metaspace:
+            piece_stripped = piece.lstrip(" ")
+            if not piece_stripped:
+                if cursor < n and text[cursor].isspace():
+                    offsets.append((cursor, cursor + 1))
+                    cursor += 1
+                else:
+                    offsets.append((cursor, cursor))
+                idx += 1
+                continue
+            while cursor < n and text[cursor].isspace():
+                cursor += 1
+            piece = piece_stripped
+
+        if not piece:
+            offsets.append((cursor, cursor))
+            idx += 1
+            continue
+
+        if text.startswith(piece, cursor):
+            end = cursor + len(piece)
+            offsets.append((cursor, end))
+            cursor = end
+        else:
+            window_end = min(n, cursor + max(32, len(piece) * 4))
+            matched = _find_piece_in_window(text, piece, cursor, window_end)
+            if matched is not None:
+                offsets.append(matched)
+                cursor = matched[1]
+            else:
+                offsets.append((cursor, cursor))
+        idx += 1
+
+    return offsets
+
+
 def _insert_cjk_latin_boundaries(text: str) -> tuple[str, list[int]]:
     """Insert virtual spaces between adjacent CJK and ASCII Latin chars with exact index mapping (R2-L1)."""
     out_chars: list[str] = []
@@ -503,18 +637,35 @@ def _align_wordpiece_offsets(text: str, tokens: list[str]) -> list[tuple[int, in
 
 
 class OnnxNerEngine:
-    """INT8 ONNX BERT-NER inference engine using onnxruntime + tokenizers + numpy only."""
+    """Local INT8 ONNX PII NER inference engine using onnxruntime + tokenizers + numpy only."""
 
     def __init__(
         self,
         model_dir: str | Path,
         *,
-        max_window_tokens: int = 256,
-        stride_tokens: int = 48,
+        max_window_tokens: int | None = None,
+        stride_tokens: int | None = None,
         min_confidence: float = 0.45,
     ) -> None:
         base = Path(model_dir)
-        model_path = base / "model_quantized.onnx"
+        meta_path = base / "model_meta.json"
+        meta: dict[str, Any] = {}
+        if meta_path.is_file():
+            try:
+                loaded_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(loaded_meta, dict):
+                    meta = loaded_meta
+            except Exception:
+                meta = {}
+
+        preferred_model = str(meta.get("model_file") or "model_quantized.onnx")
+        model_path = base / preferred_model
+        if not model_path.is_file():
+            for fallback in ("model_quantized.onnx", "model_int8.onnx", "model.onnx"):
+                candidate = base / fallback
+                if candidate.is_file():
+                    model_path = candidate
+                    break
         tokenizer_path = base / "tokenizer.json"
         config_path = base / "config.json"
 
@@ -550,19 +701,48 @@ class OnnxNerEngine:
             self._tokenizer = raw_tokenizer
             self._is_compiled_tokenizer = False
 
-        cls_id = self._tokenizer.token_to_id("[CLS]")
-        sep_id = self._tokenizer.token_to_id("[SEP]")
-        self._cls_id = int(cls_id if cls_id is not None else 101)
-        self._sep_id = int(sep_id if sep_id is not None else 102)
-
         with config_path.open("r", encoding="utf-8") as fh:
             cfg = json.load(fh)
         raw_id2label = cfg.get("id2label", {})
         self._id2label: dict[int, str] = {int(k): str(v) for k, v in raw_id2label.items()}
+        self._type_label_indices: dict[str, list[int]] = {}
+        for lbl_id, lbl_name in self._id2label.items():
+            if lbl_name == "O" or "-" not in lbl_name:
+                continue
+            _, raw_tag = lbl_name.split("-", 1)
+            mapped = _NER_LABEL_MAP.get(raw_tag.upper())
+            if mapped is not None:
+                self._type_label_indices.setdefault(mapped, []).append(lbl_id)
 
-        self._max_window_tokens = max(32, min(510, max_window_tokens))
-        self._stride_tokens = max(0, min(self._max_window_tokens // 2, stride_tokens))
+        self._prefix_ids, self._suffix_ids = _resolve_special_affixes(self._tokenizer, cfg)
+
+        # Detect whether the tokenizer uses SentencePiece Metaspace (▁) vs WordPiece (##).
+        self._uses_metaspace = False
+        try:
+            probe_ids = [int(i) for i in self._tokenizer.encode("hello world", add_special_tokens=False).ids]
+            probe_toks = [str(self._tokenizer.id_to_token(i) or "") for i in probe_ids]
+            self._uses_metaspace = any(t.startswith("\u2581") for t in probe_toks)
+        except Exception:
+            self._uses_metaspace = False
+
+        max_pos = int(cfg.get("max_position_embeddings") or 512)
+        affix_budget = len(self._prefix_ids) + len(self._suffix_ids)
+        hard_max_window = max(32, max_pos - affix_budget)
+        default_window = int(meta.get("max_window_tokens") or (1024 if max_pos >= 2048 else 256))
+        default_stride = int(meta.get("stride_tokens") or (128 if default_window >= 1024 else 48))
+
+        resolved_window = default_window if max_window_tokens is None else max_window_tokens
+        resolved_stride = default_stride if stride_tokens is None else stride_tokens
+        self._max_window_tokens = max(32, min(hard_max_window, resolved_window))
+        self._stride_tokens = max(0, min(self._max_window_tokens // 2, resolved_stride))
         self._min_confidence = min_confidence
+        self._model_id = str(
+            meta.get("model_id") or cfg.get("_name_or_path") or base.name
+        )
+
+    @property
+    def model_id(self) -> str:
+        return self._model_id
 
     def _encode_with_offsets(self, text: str) -> tuple[list[int], list[str], list[tuple[int, int]]]:
         spaced_text, virtual_to_orig = _insert_cjk_latin_boundaries(text)
@@ -575,9 +755,32 @@ class OnnxNerEngine:
             virtual_offsets = [(int(s), int(e)) for s, e in encoding.offsets]
         else:
             tokens = [str(self._tokenizer.id_to_token(i) or "") for i in ids]
-            virtual_offsets = _align_wordpiece_offsets(spaced_text, tokens)
+            if self._uses_metaspace:
+                virtual_offsets = _align_sentencepiece_offsets(spaced_text, tokens)
+            else:
+                virtual_offsets = _align_wordpiece_offsets(spaced_text, tokens)
         offsets = _map_virtual_offsets_to_orig(virtual_offsets, virtual_to_orig)
         return ids, tokens, offsets
+
+    def _is_midword_continuation(self, text: str, tok: str, c_start: int) -> bool:
+        if tok.startswith("##"):
+            return True
+        if self._uses_metaspace:
+            if tok.startswith("\u2581") or _BYTE_TOKEN_RE.match(tok) is not None:
+                return False
+            return (
+                c_start > 0
+                and c_start < len(text)
+                and _is_non_cjk_alnum(text[c_start - 1])
+                and _is_non_cjk_alnum(text[c_start])
+            )
+        return False
+
+    def _class_prob(self, probs_row: np.ndarray, mapped_type: str) -> float:
+        indices = self._type_label_indices.get(mapped_type)
+        if not indices:
+            return 0.0
+        return float(np.sum(probs_row[indices]))
 
     def _run_window(
         self,
@@ -587,7 +790,7 @@ class OnnxNerEngine:
         offsets: list[tuple[int, int]],
     ) -> list[DetectedEntity]:
         input_ids = np.array(
-            [[self._cls_id, *token_ids, self._sep_id]],
+            [[*self._prefix_ids, *token_ids, *self._suffix_ids]],
             dtype=np.int64,
         )
         seq_len = int(input_ids.shape[1])
@@ -600,7 +803,10 @@ class OnnxNerEngine:
             feeds["token_type_ids"] = np.zeros((1, seq_len), dtype=np.int64)
 
         outputs = self._session.run(None, feeds)
-        logits = outputs[0][0][1:-1]
+        raw_logits = outputs[0][0]
+        body_start = len(self._prefix_ids)
+        body_end = raw_logits.shape[0] - len(self._suffix_ids) if self._suffix_ids else raw_logits.shape[0]
+        logits = raw_logits[body_start:body_end]
         if logits.shape[0] == 0:
             return []
 
@@ -608,7 +814,6 @@ class OnnxNerEngine:
         exps = np.exp(shifted)
         probs = exps / np.sum(exps, axis=-1, keepdims=True)
         pred_ids = np.argmax(probs, axis=-1)
-        pred_scores = np.max(probs, axis=-1)
 
         entities: list[DetectedEntity] = []
         active_type: str | None = None
@@ -644,18 +849,26 @@ class OnnxNerEngine:
             active_type = None
             active_scores = []
 
-        for tok, (c_start, c_end), pred_id, score in zip(
-            tokens, offsets, pred_ids.tolist(), pred_scores.tolist(), strict=True
+        for row_idx, (tok, (c_start, c_end), pred_id) in enumerate(
+            zip(tokens, offsets, pred_ids.tolist(), strict=True)
         ):
             if c_end <= c_start:
                 continue
 
-            is_subword = tok.startswith("##")
+            is_subword = self._is_midword_continuation(text, tok, c_start)
             label = self._id2label.get(int(pred_id), "O")
+            probs_row = probs[row_idx]
 
+            # Continuation subword attached directly to an active entity: keep word intact,
+            # but score it by the active entity's actual class probability (never the O prob).
             if is_subword and active_type is not None and c_start == active_end:
                 active_end = c_end
-                active_scores.append(float(score))
+                active_scores.append(self._class_prob(probs_row, active_type))
+                continue
+
+            # Never start a brand-new entity in the middle of a word on a continuation subword.
+            if is_subword:
+                _flush()
                 continue
 
             if label == "O" or "-" not in label:
@@ -668,16 +881,14 @@ class OnnxNerEngine:
                 _flush()
                 continue
 
+            cls_prob = self._class_prob(probs_row, mapped_type)
+
             if prefix == "B":
-                if is_subword and active_type == mapped_type and c_start == active_end:
-                    active_end = c_end
-                    active_scores.append(float(score))
-                else:
-                    _flush()
-                    active_type = mapped_type
-                    active_start = c_start
-                    active_end = c_end
-                    active_scores = [float(score)]
+                _flush()
+                active_type = mapped_type
+                active_start = c_start
+                active_end = c_end
+                active_scores = [cls_prob]
             elif prefix == "I":
                 if (
                     active_type == mapped_type
@@ -685,18 +896,15 @@ class OnnxNerEngine:
                     and "\n" not in text[active_end:c_start]
                 ):
                     active_end = c_end
-                    active_scores.append(float(score))
+                    active_scores.append(cls_prob)
                 else:
+                    # Strict BIO: do not let orphan I-* tags fabricate standalone entities.
                     _flush()
-                    active_type = mapped_type
-                    active_start = c_start
-                    active_end = c_end
-                    active_scores = [float(score)]
             else:
                 _flush()
 
         _flush()
-        return entities
+        return _merge_adjacent_person_spans(text, entities)
 
     def detect(self, text: str) -> list[DetectedEntity]:
         if not text or not text.strip():
@@ -729,6 +937,36 @@ class OnnxNerEngine:
             win_start += step
 
         return _merge_overlapping_entities(all_entities)
+
+
+def _merge_adjacent_person_spans(
+    text: str,
+    entities: list[DetectedEntity],
+) -> list[DetectedEntity]:
+    """Combine adjacent PERSON spans (e.g. GIVEN_NAME + SURNAME) separated by space/hyphen."""
+    if len(entities) < 2:
+        return entities
+    merged: list[DetectedEntity] = [entities[0]]
+    for ent in entities[1:]:
+        prev = merged[-1]
+        if (
+            prev.entity_type == "PERSON"
+            and ent.entity_type == "PERSON"
+            and prev.detector == ent.detector
+            and ent.start >= prev.end
+            and text[prev.end : ent.start] in {" ", "-"}
+        ):
+            merged[-1] = DetectedEntity(
+                entity_type="PERSON",
+                start=prev.start,
+                end=ent.end,
+                text=text[prev.start : ent.end],
+                detector=prev.detector,
+                confidence=(prev.confidence + ent.confidence) / 2.0,
+            )
+        else:
+            merged.append(ent)
+    return merged
 
 
 def _merge_overlapping_entities(entities: list[DetectedEntity]) -> list[DetectedEntity]:

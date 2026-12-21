@@ -1,28 +1,32 @@
-"""Download and verify quantized ONNX BERT-base-NER weights from Hugging Face.
+"""Download and SHA-256 verify local ONNX PII NER weights from Hugging Face.
 
-Downloads:
-  - onnx/model_quantized.onnx -> <out>/model_quantized.onnx
-  - tokenizer.json            -> <out>/tokenizer.json
-  - config.json               -> <out>/config.json
+Supported variants (MIT licensed, ungated, zero torch/transformers required at runtime):
+  - small (default): Wismut/nym-pii-multilingual-small int8 (~144 MB total, ModernBERT 8192-ctx)
+      * int8/model_int8.onnx -> <out>/model_quantized.onnx
+      * int8/tokenizer.json  -> <out>/tokenizer.json
+      * int8/config.json     -> <out>/config.json
+  - base (higher accuracy): Wismut/nym-pii-multilingual int8 (~370 MB total, ModernBERT 8192-ctx)
+      * int8/model_int8.onnx -> <out>/model_quantized.onnx
+      * int8/tokenizer.json  -> <out>/tokenizer.json
+      * int8/config.json     -> <out>/config.json
 
-Verifies exact SHA-256 checksums, writes/verifies ``manifest.sha256``, and skips
-re-downloading files whose on-disk SHA-256 digests already match.
+Verifies exact pinned SHA-256 checksums, writes ``manifest.sha256`` and ``model_meta.json``,
+and skips re-downloading files whose on-disk SHA-256 digests already match.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
 
-HF_REPO = "onnx-community/bert-base-NER-ONNX"
-HF_REVISION = "9faa2f4a2d59b396888b318f596ff719cc893f1e"
-HF_BASE_URL = f"https://huggingface.co/{HF_REPO}/resolve/{HF_REVISION}"
 MANIFEST_FILENAME = "manifest.sha256"
+META_FILENAME = "model_meta.json"
 CHUNK_SIZE = 1024 * 256
 
 
@@ -30,27 +34,80 @@ CHUNK_SIZE = 1024 * 256
 class ModelArtifact:
     remote_path: str
     local_name: str
-    sha256: str  # Populated with verified SHA-256 hex digest.
+    sha256: str
 
 
-# Locked SHA-256 checksums for onnx-community/bert-base-NER-ONNX artifacts.
-ARTIFACTS: tuple[ModelArtifact, ...] = (
-    ModelArtifact(
-        "onnx/model_quantized.onnx",
-        "model_quantized.onnx",
-        "b324e829f1fad3b897f926d1a1d1372803c6d04546831a3a2ed103652b916adf",
+@dataclass(frozen=True)
+class ModelVariantSpec:
+    variant: str
+    repo: str
+    revision: str
+    max_window_tokens: int
+    stride_tokens: int
+    artifacts: tuple[ModelArtifact, ...]
+
+    @property
+    def base_url(self) -> str:
+        return f"https://huggingface.co/{self.repo}/resolve/{self.revision}"
+
+
+# Locked SHA-256 checksums for Wismut nym-pii-multilingual INT8 ONNX artifacts (MIT).
+VARIANTS: dict[str, ModelVariantSpec] = {
+    "small": ModelVariantSpec(
+        variant="small",
+        repo="Wismut/nym-pii-multilingual-small",
+        revision="4348999cd3c2e20c49615e9af7c6bbb45b64cd85",
+        max_window_tokens=1024,
+        stride_tokens=128,
+        artifacts=(
+            ModelArtifact(
+                "int8/model_int8.onnx",
+                "model_quantized.onnx",
+                "139006aea2cbd8e709d322f056232570de54661f624143be4893aaa387190286",
+            ),
+            ModelArtifact(
+                "int8/tokenizer.json",
+                "tokenizer.json",
+                "c299144e68dfec1dc536204a7ae3712710c5c6cade9269a83f5042250d47d8de",
+            ),
+            ModelArtifact(
+                "int8/config.json",
+                "config.json",
+                "3f07065571e22bb73eba28ddb1fae4509c0cf703762e3bfa7a6ab2111cf7cb88",
+            ),
+        ),
     ),
-    ModelArtifact(
-        "tokenizer.json",
-        "tokenizer.json",
-        "343989712a36cd8b253efeaf8baf6a08b9d2583f78e395e83832e8ee9f8d8ee1",
+    "base": ModelVariantSpec(
+        variant="base",
+        repo="Wismut/nym-pii-multilingual",
+        revision="0ed0242d67a30ca6a83e5f118506ff1e1daf83ca",
+        max_window_tokens=1024,
+        stride_tokens=128,
+        artifacts=(
+            ModelArtifact(
+                "int8/model_int8.onnx",
+                "model_quantized.onnx",
+                "07267f6072539bbf3ba67e4653274139fd2219f598befb5c48f237585cf876e3",
+            ),
+            ModelArtifact(
+                "int8/tokenizer.json",
+                "tokenizer.json",
+                "c299144e68dfec1dc536204a7ae3712710c5c6cade9269a83f5042250d47d8de",
+            ),
+            ModelArtifact(
+                "int8/config.json",
+                "config.json",
+                "f283bae16ce8051136612ad081d7cf429530a1a1ac51f85f0a67659f97a6a5dc",
+            ),
+        ),
     ),
-    ModelArtifact(
-        "config.json",
-        "config.json",
-        "e5be6d68d7b6a7af53b759a4b7a3f57332100009ab1e798d70a7c8d8b90dcf3d",
-    ),
-)
+}
+
+# Backwards-compatible aliases pointing at the default variant.
+HF_REPO = VARIANTS["small"].repo
+HF_REVISION = VARIANTS["small"].revision
+HF_BASE_URL = VARIANTS["small"].base_url
+ARTIFACTS = VARIANTS["small"].artifacts
 
 
 def compute_file_sha256(path: Path) -> str:
@@ -64,7 +121,12 @@ def compute_file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def download_artifact(client: httpx.Client, artifact: ModelArtifact, out_dir: Path) -> str:
+def download_artifact(
+    client: httpx.Client,
+    spec: ModelVariantSpec,
+    artifact: ModelArtifact,
+    out_dir: Path,
+) -> str:
     if not artifact.sha256:
         raise RuntimeError(f"Missing locked SHA-256 checksum for {artifact.local_name}")
 
@@ -79,7 +141,7 @@ def download_artifact(client: httpx.Client, artifact: ModelArtifact, out_dir: Pa
             f"({existing_hash[:16]}... != {artifact.sha256[:16]}...); re-downloading"
         )
 
-    url = f"{HF_BASE_URL}/{artifact.remote_path}"
+    url = f"{spec.base_url}/{artifact.remote_path}"
     tmp_path = out_dir / f"{artifact.local_name}.tmp"
     print(f"[download] {url} -> {dest}")
 
@@ -111,11 +173,15 @@ def download_artifact(client: httpx.Client, artifact: ModelArtifact, out_dir: Pa
     return actual_hash
 
 
-def write_and_verify_manifest(out_dir: Path, verified_hashes: dict[str, str]) -> Path:
+def write_and_verify_manifest(
+    out_dir: Path,
+    spec: ModelVariantSpec,
+    verified_hashes: dict[str, str],
+) -> Path:
     manifest_path = out_dir / MANIFEST_FILENAME
     lines = [
         f"{verified_hashes[artifact.local_name]}  {artifact.local_name}"
-        for artifact in ARTIFACTS
+        for artifact in spec.artifacts
     ]
     manifest_content = "\n".join(lines) + "\n"
     manifest_path.write_text(manifest_content, encoding="utf-8")
@@ -135,24 +201,39 @@ def write_and_verify_manifest(out_dir: Path, verified_hashes: dict[str, str]) ->
                 f"Manifest verification failed for {filename}: "
                 f"expected {expected_hash}, got {actual_hash}"
             )
-    print(f"[verified] {manifest_path} ({len(verified_hashes)} artifacts)")
+
+    meta = {
+        "model_id": spec.repo,
+        "variant": spec.variant,
+        "revision": spec.revision,
+        "model_file": "model_quantized.onnx",
+        "max_window_tokens": spec.max_window_tokens,
+        "stride_tokens": spec.stride_tokens,
+    }
+    meta_path = out_dir / META_FILENAME
+    meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    print(f"[verified] {manifest_path} + {meta_path} ({spec.repo}, {len(verified_hashes)} artifacts)")
     return manifest_path
 
 
-def download_all(out_dir: Path) -> dict[str, str]:
+def download_all(out_dir: Path, variant: str = "small") -> dict[str, str]:
+    spec = VARIANTS.get(variant)
+    if spec is None:
+        raise ValueError(f"Unsupported variant {variant!r}; choose from {sorted(VARIANTS)}")
+
     out_dir.mkdir(parents=True, exist_ok=True)
     verified: dict[str, str] = {}
-    timeout = httpx.Timeout(connect=30.0, read=180.0, write=30.0, pool=30.0)
+    timeout = httpx.Timeout(connect=30.0, read=300.0, write=30.0, pool=30.0)
     with httpx.Client(timeout=timeout) as client:
-        for artifact in ARTIFACTS:
-            verified[artifact.local_name] = download_artifact(client, artifact, out_dir)
-    write_and_verify_manifest(out_dir, verified)
+        for artifact in spec.artifacts:
+            verified[artifact.local_name] = download_artifact(client, spec, artifact, out_dir)
+    write_and_verify_manifest(out_dir, spec, verified)
     return verified
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Download and SHA-256 verify ONNX BERT-base-NER weights."
+        description="Download and SHA-256 verify ONNX PII NER weights (Wismut nym-pii-multilingual)."
     )
     parser.add_argument(
         "--out",
@@ -160,9 +241,18 @@ def main(argv: list[str] | None = None) -> int:
         default=Path("./models/ner"),
         help="Destination directory for ONNX model artifacts (default: ./models/ner)",
     )
+    parser.add_argument(
+        "--variant",
+        choices=sorted(VARIANTS.keys()),
+        default="small",
+        help=(
+            "Model variant: 'small' (Wismut/nym-pii-multilingual-small int8, ~144 MB, default) "
+            "or 'base' (Wismut/nym-pii-multilingual int8, ~370 MB)."
+        ),
+    )
     args = parser.parse_args(argv)
     try:
-        download_all(args.out)
+        download_all(args.out, variant=args.variant)
     except Exception as exc:
         print(f"[error] {exc}", file=sys.stderr)
         return 1

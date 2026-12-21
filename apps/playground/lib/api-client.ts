@@ -4,6 +4,7 @@ import type {
   AuditVerifyResponse,
   ByokConfig,
   IngressResponse,
+  InputSource,
   PackConfig,
   PackId,
   PolicyReplayResponse,
@@ -17,9 +18,20 @@ import type {
   SimulateStageEvent,
 } from "./types";
 
+const RAW_BACKEND_URL = process.env.NEXT_PUBLIC_BACKEND_URL;
 export const BACKEND_BASE_URL = (
-  process.env.NEXT_PUBLIC_BACKEND_URL || "http://localhost:8000"
+  RAW_BACKEND_URL === "same-origin"
+    ? ""
+    : (RAW_BACKEND_URL || "http://localhost:8000")
 ).replace(/\/+$/, "");
+
+export function displayBackendUrl(): string {
+  if (BACKEND_BASE_URL) return BACKEND_BASE_URL;
+  if (typeof window !== "undefined" && window.location?.origin) {
+    return window.location.origin;
+  }
+  return "this server";
+}
 
 export class AirlockApiError extends Error implements ApiErrorShape {
   status: number;
@@ -52,7 +64,7 @@ export function toAirlockApiError(err: unknown): AirlockApiError {
     return new AirlockApiError({
       status: 0,
       code: "BACKEND_UNREACHABLE",
-      message: `Cannot reach AgentAirlock backend at ${BACKEND_BASE_URL}. Confirm the FastAPI server is running and CORS allows this origin.`,
+      message: `Cannot reach AgentAirlock backend at ${displayBackendUrl()}. Confirm the FastAPI server is running and CORS allows this origin.`,
     });
   }
   return new AirlockApiError({
@@ -245,6 +257,7 @@ export async function runIngressJson(
     render_only?: boolean;
     page_index?: number;
     tainted?: boolean;
+    input_source?: InputSource;
   },
   sessionId: string | null,
 ): Promise<IngressResponse> {
@@ -261,6 +274,7 @@ export async function runIngressPdfUpload(
     pack_id: PackId;
     page_index: number;
     tainted: boolean;
+    input_source?: InputSource;
   },
   sessionId: string | null,
 ): Promise<IngressResponse> {
@@ -269,11 +283,23 @@ export async function runIngressPdfUpload(
   form.append("pack_id", params.pack_id);
   form.append("page_index", String(params.page_index));
   form.append("tainted", String(params.tainted));
+  if (params.input_source) {
+    form.append("input_source", params.input_source);
+  }
 
   return requestJson<IngressResponse>("/v1/airlock/ingress", {
     method: "POST",
     headers: buildHeaders({ sessionId, json: false }),
     body: form,
+  });
+}
+
+export async function prepareLocalInput(
+  payload: SimulateRequest, sessionId: string, signal: AbortSignal,
+) {
+  return requestJson<import("./local-engine").MaskedRequest>("/v1/airlock/local-input", {
+    method: "POST", headers: buildHeaders({ sessionId, json: true }),
+    body: JSON.stringify(payload), signal, cache: "no-store",
   });
 }
 

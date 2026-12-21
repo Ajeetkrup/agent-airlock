@@ -1,53 +1,32 @@
 "use client";
 
-import { useCallback, useMemo, useRef, useState } from "react";
-import {
-  ArrowRight,
-  Check,
-  CheckCircle2,
-  Copy,
-  Database,
-  Play,
-  RefreshCw,
-  Repeat,
-  Shield,
-  ShieldAlert,
-  ShieldCheck,
-  Terminal,
-} from "lucide-react";
-import {
-  AirlockApiError,
-  runSimulateStream,
-  toAirlockApiError,
-} from "@/lib/api-client";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { CircleHelp, FlaskConical, Play, RefreshCw, RotateCcw, ShieldCheck, SlidersHorizontal, SquarePen, Sparkles } from "lucide-react";
+import { AirlockApiError, runSimulateStream, toAirlockApiError } from "@/lib/api-client";
+import { DEFAULT_PROVIDER_MODELS, actionName, exampleName, sourceChannelName } from "@/lib/pack-meta";
 import type {
-  ByokConfig,
-  ExecutionMode,
-  PackConfig,
-  PackId,
-  PiiSpan,
-  RedTeamPreset,
-  SimulateRequest,
-  SimulateResponse,
-  SimulateStageEvent,
+  ByokConfig, InputSource, PackConfig, PackId, RedTeamPreset, SimulateRequest, SimulateResponse, SimulateStageEvent, TaintReason,
 } from "@/lib/types";
-import { ErrorBanner } from "@/components/shared/ErrorBanner";
-import {
-  DetectorBadge,
-  ExecutionModeBadge,
-  StatusPill,
-} from "@/components/shared/StatusPill";
+import { ErrorBanner } from "../shared/ErrorBanner";
+import { Button, Disclosure, Secret } from "../shared/Controls";
+import { StatusPill } from "../shared/StatusPill";
+import { PrivacyArt } from "../shared/Illustrations";
+import type { LocalState } from "../LocalModel";
+import type { RunMode } from "@/lib/local-models";
+import { RequestResult } from "./RequestResult";
 
 interface WireInspectorProps {
   packId: PackId;
   pack: PackConfig | null;
   sessionId: string | null;
   sessionTainted: boolean;
-  isRotatingSession?: boolean;
+  busy: boolean;
+  mode: RunMode;
+  local: LocalState;
   byok: ByokConfig;
-  onExecutionModeChange: (mode: ExecutionMode) => void;
-  onSessionTainted: (tainted: boolean) => void;
-  onRotateSession: () => void;
+  onByokChange: (config: ByokConfig) => void;
+  onBusy: (value: boolean) => void;
+  onSessionTainted: (tainted: boolean, reasons?: TaintReason[]) => void;
   onAuditMutated: () => void;
   onOpenApprovalQueue: () => void;
 }
@@ -63,111 +42,12 @@ function generateUuidV4(): string {
   });
 }
 
-function getPresetLabel(preset: RedTeamPreset): string {
-  return preset.label || preset.title || preset.name || preset.id;
-}
-
 function getPresetText(preset: RedTeamPreset): string {
   return preset.text ?? preset.input_text ?? "";
 }
 
 function getPresetArgs(preset: RedTeamPreset): Record<string, unknown> {
   return preset.args ?? preset.tool_args ?? {};
-}
-
-interface TextSegment {
-  text: string;
-  span?: PiiSpan;
-}
-
-function segmentRawInput(rawText: string, spans: PiiSpan[]): TextSegment[] {
-  if (!rawText) return [];
-  const valid = [...spans]
-    .filter(
-      (s) =>
-        typeof s.start === "number" &&
-        typeof s.end === "number" &&
-        s.start >= 0 &&
-        s.end > s.start &&
-        s.end <= rawText.length,
-    )
-    .sort((a, b) => a.start - b.start || b.end - a.end);
-
-  const segments: TextSegment[] = [];
-  let cursor = 0;
-  for (const span of valid) {
-    if (span.start < cursor) continue;
-    if (span.start > cursor) {
-      segments.push({ text: rawText.slice(cursor, span.start) });
-    }
-    segments.push({ text: rawText.slice(span.start, span.end), span });
-    cursor = span.end;
-  }
-  if (cursor < rawText.length) {
-    segments.push({ text: rawText.slice(cursor) });
-  }
-  return segments;
-}
-
-interface MaskedPart {
-  kind: "plain" | "token" | "escaped";
-  text: string;
-  detector?: string;
-  entityType?: string;
-}
-
-function parseMaskedTokens(maskedText: string, spans: PiiSpan[]): MaskedPart[] {
-  if (!maskedText) return [];
-  const tokenMap = new Map<string, PiiSpan>();
-  for (const span of spans) {
-    if (span.token) {
-      tokenMap.set(span.token, span);
-    }
-  }
-
-  const regex = /(\[ESCAPED_TOKEN:[^\]]+\]|<[A-Z0-9_]+_[0-9a-f]{4,32}>)/g;
-  const parts: MaskedPart[] = [];
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
-
-  while ((match = regex.exec(maskedText)) !== null) {
-    if (match.index > lastIndex) {
-      parts.push({ kind: "plain", text: maskedText.slice(lastIndex, match.index) });
-    }
-    const matched = match[0];
-    if (matched.startsWith("[ESCAPED_TOKEN:")) {
-      parts.push({ kind: "escaped", text: matched, detector: "escaped_literal" });
-    } else {
-      const span = tokenMap.get(matched);
-      parts.push({
-        kind: "token",
-        text: matched,
-        detector: span?.detector || "regex_checksum",
-        entityType: span?.entity_type,
-      });
-    }
-    lastIndex = match.index + matched.length;
-  }
-  if (lastIndex < maskedText.length) {
-    parts.push({ kind: "plain", text: maskedText.slice(lastIndex) });
-  }
-  return parts;
-}
-
-function normalizeSqlTable(
-  sqlResult: SimulateResponse["egress"]["sql_result"],
-): { columns: string[]; rows: unknown[][] } | null {
-  if (!sqlResult) return null;
-  if (Array.isArray(sqlResult)) {
-    if (sqlResult.length === 0) return { columns: [], rows: [] };
-    const cols = Object.keys(sqlResult[0] ?? {});
-    const rows = sqlResult.map((r) => cols.map((c) => r[c]));
-    return { columns: cols, rows };
-  }
-  if (Array.isArray(sqlResult.columns) && Array.isArray(sqlResult.rows)) {
-    return { columns: sqlResult.columns, rows: sqlResult.rows };
-  }
-  return null;
 }
 
 const MONETARY_KEYS = [
@@ -215,6 +95,7 @@ interface WorkbenchDraft {
   activePresetId: string | null;
   inputText: string;
   tainted: boolean;
+  inputSource: InputSource;
   toolName: string;
   argsJson: string;
   monetaryKey: string;
@@ -235,7 +116,8 @@ function buildDefaultDraft(pack: PackConfig | null): WorkbenchDraft {
   return {
     activePresetId: initialPreset?.id ?? null,
     inputText: initialPreset ? getPresetText(initialPreset) : "",
-    tainted: initialPreset ? (initialPreset.tainted ?? true) : true,
+    tainted: initialPreset ? Boolean(initialPreset.tainted) : false,
+    inputSource: initialPreset?.input_source ?? "user_prompt",
     toolName: initialPreset?.tool_name ?? initialTool?.name ?? "",
     argsJson: JSON.stringify(initialArgsObj, null, 2),
     monetaryKey,
@@ -244,1000 +126,326 @@ function buildDefaultDraft(pack: PackConfig | null): WorkbenchDraft {
   };
 }
 
+function readArgs(text: string): Record<string, unknown> | null {
+  try {
+    const obj = JSON.parse(text.trim() || "{}");
+    return obj && typeof obj === "object" && !Array.isArray(obj) ? obj : null;
+  } catch {
+    return null;
+  }
+}
+
+const providers = { openai: "OpenAI", anthropic: "Anthropic (Claude)", gemini: "Google (Gemini)" };
+
+const stagesText: Record<string, string> = {
+  ingress: "Hiding personal details…", llm_proposal: "Preparing the action…",
+  egress_gate: "Checking safety rules…", replay_enqueue: "Recording the result…",
+};
+
+function LocalWaitTime() {
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    const start = performance.now();
+    const timer = setInterval(() => setElapsed(Math.floor((performance.now() - start) / 1000)), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  return <p>{elapsed}s elapsed · Speed depends on this device’s CPU. Keep this tab open.</p>;
+}
+
 export function WireInspector({
-  packId,
-  pack,
-  sessionId,
-  sessionTainted,
-  isRotatingSession = false,
-  byok,
-  onExecutionModeChange,
-  onSessionTainted,
-  onRotateSession,
-  onAuditMutated,
-  onOpenApprovalQueue,
+  packId, pack, sessionId, sessionTainted, busy, mode, local, byok, onByokChange,
+  onBusy, onSessionTainted, onAuditMutated, onOpenApprovalQueue,
 }: WireInspectorProps) {
-  const defaultDraft = useMemo(() => buildDefaultDraft(pack), [pack]);
+  const live = mode === "cloud";
+  const onDevice = mode === "local";
+  const initial = useMemo(() => buildDefaultDraft(pack), [pack]);
   const [draft, setDraft] = useState<WorkbenchDraft | null>(null);
-  const activeDraft = draft ?? defaultDraft;
-  const {
-    activePresetId,
-    inputText,
-    tainted,
-    toolName,
-    argsJson,
-    monetaryKey,
-    amountInput,
-    sqlQuery,
-  } = activeDraft;
+  const active = draft ?? initial;
+  const { activePresetId, inputText, tainted, inputSource, toolName, argsJson, monetaryKey, amountInput, sqlQuery } = active;
+  const update = useCallback((patch: Partial<WorkbenchDraft>) => {
+    setDraft(prev => ({...(prev ?? initial), ...patch}));
+  }, [initial]);
 
-  const updateDraft = useCallback(
-    (patch: Partial<WorkbenchDraft>) => {
-      setDraft((prev) => ({ ...(prev ?? defaultDraft), ...patch }));
-    },
-    [defaultDraft],
-  );
-
-  const [idempotencyKey, setIdempotencyKey] = useState<string>(() => generateUuidV4());
-
-  const [isStreaming, setIsStreaming] = useState<boolean>(false);
+  const [requestId, setRequestId] = useState(generateUuidV4);
   const [stages, setStages] = useState<SimulateStageEvent[]>([]);
-  const [result, setResult] = useState<SimulateResponse | null>(null);
-  const [submittedRawText, setSubmittedRawText] = useState<string>("");
-  const [lastSubmittedReq, setLastSubmittedReq] = useState<SimulateRequest | null>(null);
+  const [lastRun, setLastRun] = useState<{ mode: RunMode; summary?: string; result: SimulateResponse; request: SimulateRequest; stages: SimulateStageEvent[] } | null>(null);
   const [error, setError] = useState<AirlockApiError | null>(null);
-  const [argsError, setArgsError] = useState<string | null>(null);
-  const [copiedHash, setCopiedHash] = useState<boolean>(false);
+  const [running, setRunning] = useState(false);
+  const [edited, setEdited] = useState(false);
+  const resultRef = useRef<HTMLElement>(null);
+  const args = readArgs(argsJson);
+  const tool = pack?.mcp_tools.find(t => t.name === toolName) ?? pack?.mcp_tools[0];
+  const isSql = isSqlTool(tool?.name ?? "", pack);
+  const showAmount = monetaryKey in (tool?.sample_args ?? {}) || monetaryKey in (args ?? {});
+  const fallback = mode === "rules" && byok.simulate429;
+  const provider = byok.provider || "openai";
+  const invalidModel = live && !!byok.model.trim() && (!/^[a-zA-Z0-9._-]{1,128}$/.test(byok.model.trim()) || byok.model.includes(".."));
+  const missingKey = live && !byok.apiKey.trim();
+  const ready = !!sessionId && !busy && !!pack && !!args && !invalidModel && !missingKey && (!onDevice || local.ready);
 
-  const abortRef = useRef<AbortController | null>(null);
-  const selectedToolIsSql = useMemo(
-    () => isSqlTool(toolName, pack),
-    [toolName, pack],
-  );
-
-  const applyPreset = useCallback(
-    (preset: RedTeamPreset) => {
-      const presetArgs = getPresetArgs(preset);
-      const matchedTool = pack?.mcp_tools.find((t) => t.name === preset.tool_name);
-      const nextMonetaryKey = detectMonetaryKey(presetArgs, matchedTool?.sample_args);
-      const rawAmt = presetArgs[nextMonetaryKey];
-      setDraft({
-        activePresetId: preset.id,
-        inputText: getPresetText(preset),
-        tainted: preset.tainted ?? true,
-        toolName: preset.tool_name || "",
-        argsJson: JSON.stringify(presetArgs, null, 2),
-        monetaryKey: nextMonetaryKey,
-        amountInput: rawAmt !== undefined && rawAmt !== null ? String(rawAmt) : "",
-        sqlQuery: preset.sql_query ?? "",
-      });
-      setIdempotencyKey(generateUuidV4());
-      setArgsError(null);
-      setError(null);
-    },
-    [pack],
-  );
-
-  const handleAmountChange = (val: string) => {
-    let nextArgsJson = argsJson;
-    try {
-      const parsed = JSON.parse(argsJson || "{}") as Record<string, unknown>;
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        if (val.trim() === "") {
-          delete parsed[monetaryKey];
-        } else {
-          parsed[monetaryKey] = val.trim();
-        }
-        nextArgsJson = JSON.stringify(parsed, null, 2);
-        setArgsError(null);
-      }
-    } catch {
-      // Leave JSON intact if user is mid-edit
-    }
-    updateDraft({ amountInput: val, argsJson: nextArgsJson });
-  };
-
-  const handleToolSelect = (selectedName: string) => {
-    const tool = pack?.mcp_tools.find((t) => t.name === selectedName);
-    if (tool?.sample_args) {
-      const nextMonetaryKey = detectMonetaryKey(tool.sample_args, tool.sample_args);
-      const rawAmt = tool.sample_args[nextMonetaryKey];
-      const nextSql =
-        typeof tool.sample_args.sql_query === "string"
-          ? tool.sample_args.sql_query
-          : "";
-      updateDraft({
-        toolName: selectedName,
-        argsJson: JSON.stringify(tool.sample_args, null, 2),
-        monetaryKey: nextMonetaryKey,
-        amountInput: rawAmt !== undefined && rawAmt !== null ? String(rawAmt) : "",
-        sqlQuery: nextSql,
-      });
-      setArgsError(null);
-    } else {
-      updateDraft({
-        toolName: selectedName,
-        sqlQuery: "",
-      });
-    }
-  };
-
-  const executeSimulation = async (req: SimulateRequest, rotateKeyAfter: boolean) => {
-    if (abortRef.current) {
-      abortRef.current.abort();
-    }
-    const controller = new AbortController();
-    abortRef.current = controller;
-
-    setIsStreaming(true);
+  function selectExample(preset: RedTeamPreset) {
+    if (!pack) return;
+    setDraft(buildDefaultDraft({...pack, red_team_presets: [preset]}));
+    setRequestId(generateUuidV4());
+    setLastRun(null);
     setError(null);
-    setStages([]);
-    setSubmittedRawText(req.text);
+    setEdited(false);
+  }
 
+  function editArgs(text: string, nextTool = toolName) {
+    const parsed = readArgs(text);
+    if (!parsed) return update({argsJson: text});
+    const sample = pack?.mcp_tools.find(t => t.name === nextTool)?.sample_args;
+    const key = detectMonetaryKey(parsed, sample);
+    update({
+      toolName: nextTool, argsJson: text, monetaryKey: key, amountInput: String(parsed[key] ?? ""),
+      sqlQuery: typeof parsed.sql_query === "string" ? parsed.sql_query : nextTool === toolName ? sqlQuery : "",
+    });
+  }
+
+  function setAmount(value: string) {
+    if (!args) return;
+    const next = {...args};
+    if (value.trim()) next[monetaryKey] = value.trim();
+    else delete next[monetaryKey];
+    update({ amountInput: value, argsJson: JSON.stringify(next, null, 2) });
+  }
+
+  async function run(repeat = false) {
+    if (!ready || !args || !sessionId || !pack) return;
+    let request: SimulateRequest = repeat && lastRun ? lastRun.request : {
+      pack_id: packId, text: inputText, tainted, input_source: inputSource,
+      tool_name: toolName || undefined, args,
+      sql_query: isSql && sqlQuery.trim() ? sqlQuery.trim() : undefined,
+      idempotency_key: requestId.trim() || generateUuidV4(), simulate_429: fallback,
+    };
+    const config: ByokConfig = live ? {...byok, simulate429: false} :
+      {provider: "", apiKey: "", model: "", simulate429: fallback};
+    setRunning(true);
+    onBusy(true);
+    setError(null);
+    if (!repeat) setLastRun(null);
+    setStages([]);
+    setEdited(false);
+    if (window.matchMedia("(max-width: 850px)").matches) resultRef.current?.focus();
+    let progress: SimulateStageEvent[] = [];
     try {
-      const simResult = await runSimulateStream(req, {
-        sessionId,
-        byok,
-        signal: controller.signal,
-        onStage: (evt) => {
-          setStages((prev) => {
-            const idx = prev.findIndex((s) => s.stage === evt.stage);
-            if (idx === -1) return [...prev, evt];
-            const updated = [...prev];
-            updated[idx] = evt;
-            return updated;
-          });
+      let summary = repeat ? lastRun?.summary : undefined;
+      if (onDevice && !repeat) {
+        const answer = await local.propose(request, sessionId, pack, onSessionTainted);
+        request = {...request, local_proposal: answer.proposal};
+        summary = answer.summary;
+      }
+      const result = await runSimulateStream(request, {
+        sessionId, byok: config,
+        onStage(event) {
+          progress = [...progress.filter(item => item.stage !== event.stage), event];
+          setStages(progress);
+          if (event.stage === "ingress" && (request.tainted || event.meta?.effective_tainted)) {
+            onSessionTainted(true);
+          }
         },
       });
-      setResult(simResult);
-      setLastSubmittedReq(req);
-      onExecutionModeChange(simResult.execution_mode);
-      if (simResult.session_tainted === true) {
-        onSessionTainted(true);
+      setLastRun({mode, summary, result, request, stages: progress});
+      if (result.session_tainted) {
+        onSessionTainted(true, result.taint?.reasons ?? result.egress.taint?.reasons);
       }
       onAuditMutated();
-      if (rotateKeyAfter) {
-        setIdempotencyKey(generateUuidV4());
-      }
+      setRequestId(generateUuidV4());
     } catch (err) {
-      const apiErr = toAirlockApiError(err);
-      if (apiErr.code !== "REQUEST_ABORTED") {
-        setError(apiErr);
-      }
+      const failure = toAirlockApiError(err);
+      if (failure.code !== "REQUEST_ABORTED") setError(failure);
     } finally {
-      setIsStreaming(false);
+      setRunning(false);
+      onBusy(false);
     }
-  };
+  }
 
-  const handleRunFresh = async () => {
-    let parsedArgs: Record<string, unknown> = {};
-    if (argsJson.trim()) {
-      try {
-        const parsed = JSON.parse(argsJson);
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-          setArgsError("Tool args must be a JSON object.");
-          return;
-        }
-        parsedArgs = parsed as Record<string, unknown>;
-        setArgsError(null);
-      } catch (e) {
-        setArgsError(
-          e instanceof Error ? `Invalid JSON: ${e.message}` : "Invalid JSON",
-        );
-        return;
-      }
-    }
-
-    const activeKey = idempotencyKey.trim() || generateUuidV4();
-    setIdempotencyKey(activeKey);
-
-    const effectiveTainted = sessionTainted || tainted;
-    const includeSql = isSqlTool(toolName, pack) && sqlQuery.trim().length > 0;
-    const payload: SimulateRequest = {
-      pack_id: packId,
-      text: inputText,
-      tainted: effectiveTainted,
-      tool_name: toolName || undefined,
-      args: parsedArgs,
-      ...(includeSql ? { sql_query: sqlQuery.trim() } : {}),
-      idempotency_key: activeKey,
-      simulate_429: byok.simulate429,
-    };
-
-    await executeSimulation(payload, true);
-  };
-
-  const canReplay409 =
-    !isStreaming &&
-    Boolean(lastSubmittedReq?.idempotency_key) &&
-    result?.egress.decision === "STAGED";
-
-  const handleReplaySameKey = async () => {
-    if (!lastSubmittedReq || result?.egress.decision !== "STAGED") return;
-    setIdempotencyKey(lastSubmittedReq.idempotency_key || "");
-    await executeSimulation(
-      {
-        ...lastSubmittedReq,
-        simulate_429: byok.simulate429,
-      },
-      false,
-    );
-  };
-
-  const effectiveTainted = sessionTainted || tainted;
-
-  const rawSegments = useMemo(() => {
-    const textOnlySpans = (result?.ingress.spans ?? []).filter(
-      (span) => (span.source ?? "text") === "text",
-    );
-    return segmentRawInput(submittedRawText, textOnlySpans);
-  }, [submittedRawText, result]);
-
-  const maskedParts = useMemo(
-    () =>
-      parseMaskedTokens(
-        result?.ingress.masked_text ?? "",
-        result?.ingress.spans ?? [],
-      ),
-    [result],
+  const currentExample = pack?.red_team_presets.find(p => p.id === activePresetId);
+  const exampleStartsUntrusted = Boolean(
+    currentExample?.tainted ||
+    (currentExample?.input_source && currentExample.input_source !== "user_prompt") ||
+    currentExample?.category === "capability_taint" ||
+    currentExample?.category === "content_injection",
   );
+  const exampleMatches = !edited && mode === "rules" && currentExample && (!sessionTainted || exampleStartsUntrusted);
+  const previous = edited || lastRun?.mode !== mode || lastRun.result.session_id !== sessionId ||
+    (onDevice && lastRun.request.local_proposal?.model !== local.choice.id);
 
-  const sqlTable = useMemo(
-    () => normalizeSqlTable(result?.egress.sql_result),
-    [result],
-  );
+  function selectCustom() {
+    if (!pack) return;
+    const base = buildDefaultDraft(pack);
+    setDraft({
+      ...base,
+      activePresetId: null,
+      inputText: "",
+      argsJson: "{}",
+      sqlQuery: "",
+      amountInput: "",
+      tainted: false,
+      inputSource: "user_prompt",
+    });
+    setRequestId(generateUuidV4());
+    setLastRun(null);
+    setError(null);
+    setEdited(false);
+  }
+  const runLabel = onDevice ? "Run local AI" : live ? "Run with live AI" : fallback ? "Test rate limit" : "Run simulation";
+  const progress = local.phase || stagesText[stages.at(-1)?.stage ?? ""] || "Starting test…";
+  const runHelp = missingKey ? "Enter your API key to run a live test" : invalidModel ? "Check the model name" :
+    !args ? "Fix the action details in Advanced options" : !sessionId ? "Connect to the server to run this test" :
+    onDevice ? (local.ready ? "Ask the model on this device to suggest an action, then apply the server’s safety rules" : "Download a model above before running a local test") :
+    live ? "Send the masked request to your AI provider and check its proposed action" :
+    fallback ? "Simulate an AI provider rate limit and check the fallback decision" :
+    "Hide personal details and check the selected action without calling an AI provider";
 
-  const stagedItem =
-    result?.egress.write_queue_item ?? result?.egress.write_item ?? null;
+  return <div className="stack">
+    {live && <section className="panel pad stack">
+      <h2><Sparkles/>Use your own AI model</h2>
+      <fieldset disabled={busy} className="three">
+        <label className="field">AI provider
+          <select value={provider} onChange={e => onByokChange({...byok,
+            provider: e.target.value as ByokConfig["provider"], model: "", apiKey: ""})}>
+            {Object.entries(providers).map(([id, name]) => <option value={id} key={id}>{name}</option>)}
+          </select>
+        </label>
+        <label className="field">Model name
+          <input value={byok.model} placeholder={DEFAULT_PROVIDER_MODELS[provider]} autoComplete="off"
+            spellCheck={false} onChange={e => onByokChange({...byok, model: e.target.value})}/>
+          {invalidModel && <small role="alert">Use letters, numbers, single dots, dashes or underscores.</small>}
+        </label>
+        <Secret key={provider} id="api-key" label="API key" value={byok.apiKey} placeholder="Paste your provider’s key"
+          onChange={apiKey => onByokChange({...byok, apiKey})}/>
+      </fieldset>
+      <p>Leave the model blank for the server default, or enter a model ID from your account. Your key stays in page memory and goes to the server only on live runs. <Button className="link" disabled={!byok.apiKey || busy} title="Remove the API key from this page" onClick={() => onByokChange({...byok, apiKey: ""})}>Clear key</Button></p>
+      <p>Use sample data. Your provider receives the masked request and action details and may charge for the call. Detection can miss details.</p>
+    </section>}
 
-  const copyEventHash = async () => {
-    const hash = result?.egress.audit_event?.event_hash;
-    if (!hash) return;
-    try {
-      await navigator.clipboard.writeText(hash);
-      setCopiedHash(true);
-      setTimeout(() => setCopiedHash(false), 1800);
-    } catch {
-      // Clipboard blocked in non-secure context
-    }
-  };
+    <div className="workbench">
+      <section className="panel">
+        <div className="panel-head">
+          <h2><SquarePen/>Your request</h2>
+          <Button className="link" title="Restore the selected example or clear your custom request" disabled={busy || !pack}
+            onClick={() => currentExample ? selectExample(currentExample) : selectCustom()}><RotateCcw/>Reset</Button>
+        </div>
+        <fieldset disabled={!pack || busy} className="pad stack editor" onChange={event => { if (event.target instanceof HTMLElement && event.target.id !== "example") setEdited(true); }}>
+          <label className="field">Example
+            <select id="example" value={activePresetId ?? ""} title="Choose an example or start with your own text"
+              onChange={e => { const preset = pack?.red_team_presets.find(p => p.id === e.target.value); if (preset) selectExample(preset); else selectCustom(); }}>
+              {!pack && <option value="">Waiting for examples…</option>}
+              {pack?.red_team_presets.map(p => <option key={p.id} value={p.id}>{exampleName(p)}</option>)}
+              {pack && <option value="">Write my own request</option>}
+            </select>
+          </label>
 
-  return (
-    <div className="space-y-4">
-      {/* Red-Team Preset Selector Bar */}
-      <section className="rounded-md border border-slate-200 bg-white p-4">
-        <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
-          <div>
-            <h2 className="text-sm font-semibold text-slate-900">
-              Red-team simulation workbench
-            </h2>
-            <p className="text-xs text-slate-500">
-              Select a domain scenario or edit inputs directly to inspect ingress masking,
-              outbound wire payloads, and egress policy enforcement over SSE.
-            </p>
-          </div>
-          {pack && (
-            <span className="font-mono text-xs text-slate-500">
-              {pack.red_team_presets.length} presets · {pack.mcp_tools.length} governed MCP tools
+          <label className="field">Request text
+            <textarea rows={5} value={inputText} placeholder="Type a request or paste sample text"
+              onChange={e => update({inputText: e.target.value})}/>
+          </label>
+
+          <div className={"fields " + (showAmount ? "amount" : "")}>
+            <label className="field"><span className="with-icon" title="Rules only checks the selected action. AI models may suggest a different action.">Action to check
+              <CircleHelp aria-label="An AI model can suggest a different action."/>
             </span>
-          )}
-        </div>
-
-        <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
-          {(pack?.red_team_presets ?? []).map((preset) => {
-            const selected = activePresetId === preset.id;
-            return (
-              <button
-                key={preset.id}
-                type="button"
-                onClick={() => applyPreset(preset)}
-                className={`text-left rounded-md border px-3 py-2.5 transition-colors ${
-                  selected
-                    ? "border-blue-600 bg-blue-50/60 ring-1 ring-blue-600/20"
-                    : "border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50"
-                }`}
-              >
-                <div className="flex items-center justify-between gap-1.5">
-                  <span className="text-xs font-semibold text-slate-900 truncate">
-                    {getPresetLabel(preset)}
-                  </span>
-                  {preset.expected_decision && (
-                    <StatusPill value={preset.expected_decision} size="xs" />
-                  )}
-                </div>
-                {preset.description && (
-                  <p className="mt-1 text-[11px] leading-snug text-slate-500 line-clamp-2">
-                    {preset.description}
-                  </p>
-                )}
-              </button>
-            );
-          })}
-          {!pack && (
-            <div className="col-span-full rounded border border-dashed border-slate-200 px-3 py-2 text-xs text-slate-500">
-              Waiting for pack metadata from backend (/v1/airlock/packs/{packId})...
-            </div>
-          )}
-        </div>
-
-        {/* Editable Inputs Grid */}
-        <div className="mt-4 grid grid-cols-1 lg:grid-cols-12 gap-4">
-          <div className="lg:col-span-6 space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <label
-                htmlFor="airlock-untrusted-input"
-                className="text-xs font-medium text-slate-700"
-              >
-                Untrusted ingress text (document / prompt / payload)
-              </label>
-              <label
-                className={`inline-flex items-center gap-1.5 text-xs text-slate-700 select-none ${
-                  sessionTainted ? "cursor-not-allowed" : "cursor-pointer"
-                }`}
-              >
-                <input
-                  type="checkbox"
-                  checked={effectiveTainted}
-                  disabled={sessionTainted}
-                  onChange={(e) => updateDraft({ tainted: e.target.checked })}
-                  className="h-3.5 w-3.5 rounded border-slate-300 text-purple-700 disabled:opacity-70 focus:ring-blue-600"
-                />
-                <span>Mark context tainted</span>
-                {effectiveTainted && <StatusPill value="TAINTED_SOURCE" size="xs" />}
-              </label>
-            </div>
-            {sessionTainted && (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-purple-200 bg-purple-50/80 px-2.5 py-1.5 text-[11px] text-purple-900">
-                <span>
-                  Sticky session taint active — click Rotate Session to test trusted runs
-                </span>
-                <button
-                  type="button"
-                  onClick={onRotateSession}
-                  disabled={isRotatingSession}
-                  className="inline-flex items-center gap-1 rounded border border-purple-300 bg-white px-2 py-0.5 font-medium text-purple-900 hover:bg-purple-50 disabled:opacity-50 cursor-pointer shrink-0"
-                >
-                  <RefreshCw
-                    className={`h-3 w-3 ${isRotatingSession ? "animate-spin" : ""}`}
-                  />
-                  Rotate Session
-                </button>
-              </div>
-            )}
-            <textarea
-              id="airlock-untrusted-input"
-              rows={5}
-              value={inputText}
-              onChange={(e) => updateDraft({ inputText: e.target.value })}
-              placeholder="Paste raw PII/PHI, literal fake tokens like <SSN_0000000000000000>, or untrusted document addenda..."
-              className="w-full rounded-md border border-slate-200 bg-slate-50/50 px-3 py-2 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-600/15"
-            />
-            <div className="space-y-1">
-              <div className="flex items-center justify-between gap-2">
-                <label
-                  htmlFor="airlock-sql-query"
-                  className="flex items-center gap-1.5 text-xs font-medium text-slate-700"
-                >
-                  <Database className="h-3.5 w-3.5 text-slate-400" />
-                  Optional DuckDB SQL query (validated by sqlglot AST gate)
-                </label>
-                {!selectedToolIsSql && (
-                  <span className="font-mono text-[10px] text-slate-400">
-                    SQL tool only
-                  </span>
-                )}
-              </div>
-              <input
-                id="airlock-sql-query"
-                type="text"
-                value={sqlQuery}
-                disabled={!selectedToolIsSql}
-                onChange={(e) => updateDraft({ sqlQuery: e.target.value })}
-                placeholder={
-                  selectedToolIsSql
-                    ? "e.g. SELECT * FROM wire_ledger LIMIT 10"
-                    : "Select a SQL read tool to attach sql_query"
-                }
-                className="w-full rounded-md border border-slate-200 bg-slate-50/50 px-3 py-1.5 font-mono text-xs text-slate-900 placeholder:text-slate-400 disabled:bg-slate-100 disabled:text-slate-400 focus:border-blue-600 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-600/15"
-              />
-            </div>
+              <select title="Rules only checks this action. AI can suggest a different one." value={toolName}
+                onChange={e => {
+                  const next = pack?.mcp_tools.find(t => t.name === e.target.value);
+                  editArgs(JSON.stringify(next?.sample_args ?? {}, null, 2), e.target.value);
+                }}>
+                <option value="">Use the scenario default</option>
+                {pack?.mcp_tools.map(t => <option value={t.name} key={t.name}>{actionName(t.name)}</option>)}
+              </select>
+            </label>
+            {showAmount && <label className="field">Amount
+              <input value={amountInput} inputMode="decimal" disabled={!args} onChange={e => setAmount(e.target.value)}/>
+            </label>}
           </div>
+          {isSql && <label className="field">SQL query
+            <textarea rows={3} className="mono" spellCheck={false} value={sqlQuery} disabled={!args}
+              onChange={e => update({sqlQuery: e.target.value, ...(args && "sql_query" in args
+                ? {argsJson: JSON.stringify({...args, sql_query: e.target.value}, null, 2)} : {})})}/>
+          </label>}
 
-          <div className="lg:col-span-6 space-y-2.5">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              <div>
-                <label
-                  htmlFor="airlock-tool-select"
-                  className="block text-xs font-medium text-slate-700 mb-1"
-                >
-                  Proposed MCP tool
-                </label>
-                <select
-                  id="airlock-tool-select"
-                  value={toolName}
-                  onChange={(e) => handleToolSelect(e.target.value)}
-                  className="w-full rounded-md border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
-                >
-                  <option value="">Auto-resolve from scenario / LLM</option>
-                  {(pack?.mcp_tools ?? []).map((t) => (
-                    <option key={t.name} value={t.name}>
-                      {t.name} ({t.kind})
-                    </option>
-                  ))}
-                </select>
+          <Disclosure label={<><SlidersHorizontal/>Advanced options</>} title="Edit action details, source trust, request ID and rate limit tests">
+            {currentExample && <div className="example-info">
+              <div className="between"><strong>Original example</strong>
+                {currentExample.expected_decision && <StatusPill value={currentExample.expected_decision}/>}
               </div>
-              <div>
-                <label
-                  htmlFor="airlock-amount-field"
-                  className="block text-xs font-medium text-slate-700 mb-1"
-                >
-                  Amount (<span className="font-mono text-slate-500">{monetaryKey}</span>)
-                </label>
-                <input
-                  id="airlock-amount-field"
-                  type="text"
-                  value={amountInput}
-                  onChange={(e) => handleAmountChange(e.target.value)}
-                  placeholder="e.g. 12500.00"
-                  className="w-full rounded-md border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
-                />
-              </div>
+              <small>{currentExample.description}</small>
+              <small>Inferred source: {sourceChannelName(inputSource)}</small>
+            </div>}
+            <label className="check">
+              <input type="checkbox" checked={tainted}
+                onChange={e => update({tainted: e.target.checked})}/>Force untrusted flag (manual override)
+            </label>
+            <small>
+              Manually marks this request untrusted even for a direct prompt. External sources and hidden instructions are also detected automatically.
+              {sessionTainted && " This session is already restricted from an earlier untrusted request."}
+            </small>
+            {mode === "rules" && <label className="check"><input type="checkbox" checked={fallback}
+              onChange={e => onByokChange({...byok, simulate429: e.target.checked})}/>Simulate an AI rate limit (HTTP 429)</label>}
+            {!showAmount && <label className="field">Optional amount
+              <input value={amountInput} inputMode="decimal" disabled={!args} onChange={e => setAmount(e.target.value)}/>
+            </label>}
+            <label className="field">Action details (JSON)
+              <code>{tool?.name}</code>
+              <textarea rows={5} className="mono" spellCheck={false} value={argsJson} onChange={e => editArgs(e.target.value)}/>
+            </label>
+            <div className="field"><div className="between">
+              <label htmlFor="request-id">Request ID</label>
+              <Button className="link" title="Generate a unique ID for the next request" onClick={() => setRequestId(generateUuidV4())}><RefreshCw/>New ID</Button>
             </div>
-
-            <div>
-              <div className="flex items-center justify-between mb-1">
-                <label
-                  htmlFor="airlock-args-json"
-                  className="text-xs font-medium text-slate-700"
-                >
-                  Tool arguments (JSON)
-                </label>
-                {argsError && (
-                  <span className="text-[11px] font-medium text-rose-600">
-                    {argsError}
-                  </span>
-                )}
-              </div>
-              <textarea
-                id="airlock-args-json"
-                rows={3}
-                value={argsJson}
-                onChange={(e) => {
-                  const nextText = e.target.value;
-                  let patch: Partial<WorkbenchDraft> = { argsJson: nextText };
-                  try {
-                    const parsed = JSON.parse(nextText);
-                    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-                      const obj = parsed as Record<string, unknown>;
-                      const detected = detectMonetaryKey(obj);
-                      const rawAmt = obj[detected];
-                      patch = {
-                        argsJson: nextText,
-                        monetaryKey: detected,
-                        amountInput:
-                          rawAmt !== undefined && rawAmt !== null ? String(rawAmt) : "",
-                      };
-                    }
-                  } catch {
-                    // User mid-edit
-                  }
-                  updateDraft(patch);
-                  setArgsError(null);
-                }}
-                className="w-full rounded-md border border-slate-200 bg-slate-50/50 px-3 py-1.5 font-mono text-xs text-slate-900 focus:border-blue-600 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-600/15"
-              />
+              <input id="request-id" value={requestId} onChange={e => setRequestId(e.target.value)}/>
+              <small>Each run gets a new ID to prevent accidental duplicate changes.</small>
             </div>
-
-            <div>
-              <div className="flex items-center justify-between mb-1">
-                <label
-                  htmlFor="airlock-idempotency-key"
-                  className="text-xs font-medium text-slate-700"
-                >
-                  Idempotency key (auto-rotates after fresh run)
-                </label>
-                <button
-                  type="button"
-                  onClick={() => setIdempotencyKey(generateUuidV4())}
-                  className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 hover:text-slate-900"
-                >
-                  <RefreshCw className="h-3 w-3" />
-                  New UUID
-                </button>
-              </div>
-              <input
-                id="airlock-idempotency-key"
-                type="text"
-                value={idempotencyKey}
-                onChange={(e) => setIdempotencyKey(e.target.value)}
-                className="w-full rounded-md border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-800 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
-              />
-            </div>
-          </div>
-        </div>
-
-        {/* Action Row */}
-        <div className="mt-4 pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={handleRunFresh}
-              disabled={isStreaming}
-              className="inline-flex items-center gap-2 rounded-md bg-blue-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-50 transition-colors cursor-pointer"
-            >
-              <Play className="h-3.5 w-3.5" />
-              {isStreaming ? "Streaming SSE Pipeline..." : "Run Through Airlock (SSE)"}
-            </button>
-            <button
-              type="button"
-              onClick={handleReplaySameKey}
-              disabled={!canReplay409}
-              title={
-                canReplay409
-                  ? `Re-send key ${lastSubmittedReq?.idempotency_key} to trigger HTTP 409 idempotency protection`
-                  : "Run a STAGED 2PC write first to test 409 duplicate-key rejection"
-              }
-              className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-45 transition-colors cursor-pointer"
-            >
-              <Repeat className="h-3.5 w-3.5 text-slate-500" />
-              Replay Same Key (Test 409)
-            </button>
-          </div>
-          {canReplay409 && lastSubmittedReq?.idempotency_key ? (
-            <span className="font-mono text-[11px] text-slate-500">
-              Staged key: {lastSubmittedReq.idempotency_key}
-            </span>
-          ) : (
-            <span className="text-[11px] text-slate-500">
-              Run a STAGED 2PC write first to test 409 duplicate-key rejection
-            </span>
+          </Disclosure>
+          {!args && <p className="validation" role="alert">Enter a valid JSON object in Advanced options.</p>}
+          {((tainted || inputSource !== "user_prompt") && !sessionTainted) && (
+            <small>
+              This example uses untrusted input ({tainted ? "manual flag" : sourceChannelName(inputSource)}). It will restrict later actions in this session.
+            </small>
           )}
-        </div>
+          <div className="run-row">
+            <Button className="primary" disabled={!ready} title={runHelp} onClick={() => run()}>
+              <Play fill="currentColor"/>{running ? "Checking…" : runLabel}
+            </Button>
+            <small>{onDevice ? (local.ready ? local.choice.name + " Q8" : local.progress !== null ? "Downloading model…" : local.unsupported ? "Choose another mode" : local.saved ? "Check memory settings" : "Download a model first") : live ? (missingKey ? "Enter your API key above" : providers[provider]) : "No API key needed"}</small>
+          </div>
+        </fieldset>
       </section>
 
-      {/* Error / 409 Conflict Banner */}
-      <ErrorBanner
-        error={error}
-        context="session"
-        onDismiss={() => setError(null)}
-        titleOverride={
-          error?.status === 409
-            ? "409 Duplicate Idempotency Key — Replay blocked atomically"
-            : undefined
-        }
-      />
-
-      {/* Live SSE Pipeline Stage Progress */}
-      {(isStreaming || stages.length > 0) && (
-        <section className="rounded-md border border-slate-200 bg-white px-4 py-2.5">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 mr-1">
-              <Terminal className="h-3.5 w-3.5 text-blue-700" />
-              SSE Pipeline
-            </span>
-            {stages.map((st, idx) => {
-              const isRunning = st.status === "running";
-              return (
-                <div key={`${st.stage}-${idx}`} className="inline-flex items-center gap-1.5">
-                  {idx > 0 && <ArrowRight className="h-3 w-3 text-slate-300" />}
-                  <span
-                    className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 font-mono text-[11px] ${
-                      isRunning
-                        ? "border-blue-200 bg-blue-50 text-blue-800"
-                        : "border-slate-200 bg-slate-50 text-slate-800"
-                    }`}
-                  >
-                    {isRunning ? (
-                      <span className="h-2 w-2 rounded-full bg-blue-600 animate-pulse" />
-                    ) : (
-                      <CheckCircle2 className="h-3 w-3 text-emerald-600" />
-                    )}
-                    <span>{st.label || st.stage}</span>
-                    {st.detail && (
-                      <span className="text-slate-500">({st.detail})</span>
-                    )}
-                  </span>
-                </div>
-              );
-            })}
-            {isStreaming && (
-              <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-blue-700">
-                <span className="h-1.5 w-1.5 rounded-full bg-blue-600 animate-pulse" />
-                streaming...
-              </span>
-            )}
-          </div>
-        </section>
-      )}
-
-      {/* 3-Column Wire Proof Inspector */}
-      <section className="grid grid-cols-1 xl:grid-cols-3 gap-4">
-        {/* Column 1: Raw Client Input */}
-        <div className="flex flex-col rounded-md border border-slate-200 bg-white">
-          <div className="flex items-center justify-between gap-2 border-b border-slate-200 bg-slate-50/70 px-4 py-2.5">
-            <div className="flex items-center gap-2">
-              <span className="inline-flex h-5 w-5 items-center justify-center rounded border border-slate-300 bg-white font-mono text-[11px] font-semibold text-slate-700">
-                1
-              </span>
-              <h3 className="text-xs font-semibold text-slate-900">
-                Raw Client Input
-              </h3>
-            </div>
-            {result ? (
-              result.ingress.tainted || result.session_tainted ? (
-                <StatusPill value="TAINTED_SOURCE" size="xs" />
-              ) : (
-                <span className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[10px] text-slate-600">
-                  TRUSTED
-                </span>
-              )
-            ) : (
-              <span className="font-mono text-[11px] text-slate-400">
-                Pre-ingress
-              </span>
-            )}
-          </div>
-
-          <div className="p-4 flex-1 space-y-3">
-            {!result ? (
-              <p className="text-xs text-slate-500">
-                Run a scenario to highlight detected ONNX NER and checksum-verified PII spans
-                inside raw client input before tokenization.
-              </p>
-            ) : (
-              <>
-                <div className="rounded border border-slate-200 bg-slate-50/70 p-3 font-mono text-xs leading-relaxed text-slate-800 whitespace-pre-wrap break-words">
-                  {rawSegments.length > 0
-                    ? rawSegments.map((seg, i) => {
-                        if (!seg.span) {
-                          return <span key={i}>{seg.text}</span>;
-                        }
-                        const isNer = seg.span.detector.toLowerCase().includes("ner");
-                        return (
-                          <mark
-                            key={i}
-                            title={`${seg.span.entity_type} · ${seg.span.detector} -> ${seg.span.token}`}
-                            className={`rounded px-1 py-0.5 border font-medium ${
-                              isNer
-                                ? "bg-indigo-50 text-indigo-900 border-indigo-200"
-                                : "bg-sky-50 text-sky-900 border-sky-200"
-                            }`}
-                          >
-                            {seg.text}
-                            <sup className="ml-1 text-[9px] font-semibold opacity-75">
-                              {seg.span.entity_type}
-                            </sup>
-                          </mark>
-                        );
-                      })
-                    : submittedRawText || "(empty text)"}
-                </div>
-
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between text-[11px] text-slate-500">
-                    <span className="font-medium text-slate-700">
-                      Detected PII / PHI spans ({result.ingress.spans.length})
-                    </span>
-                    <span className="font-mono">
-                      detectors: {result.ingress.detectors_active.join(", ") || "regex"}
-                    </span>
-                  </div>
-                  {result.ingress.spans.length === 0 ? (
-                    <p className="rounded border border-dashed border-slate-200 px-2.5 py-2 text-xs text-slate-500">
-                      No PII spans detected in raw input.
-                    </p>
-                  ) : (
-                    <div className="divide-y divide-slate-100 rounded border border-slate-200 bg-white max-h-56 overflow-y-auto">
-                      {result.ingress.spans.map((span, idx) => (
-                        <div
-                          key={`${span.token}-${idx}`}
-                          className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs"
-                        >
-                          <div className="shrink-0 flex items-center gap-1.5">
-                            <span className="font-mono text-[11px] font-semibold text-slate-800 whitespace-nowrap">
-                              {span.entity_type}
-                            </span>
-                            <DetectorBadge detector={span.detector} />
-                            {span.source === "sql_query" && (
-                              <span className="shrink-0 whitespace-nowrap rounded border border-amber-200 bg-amber-50 px-1 py-0.5 font-mono text-[9px] font-semibold text-amber-800">
-                                SQL
-                              </span>
-                            )}
-                            {span.suppressed && (
-                              <span className="shrink-0 whitespace-nowrap rounded border border-rose-200 bg-rose-50 px-1 py-0.5 font-mono text-[9px] text-rose-700">
-                                suppressed
-                              </span>
-                            )}
-                          </div>
-                          <span
-                            title={span.token}
-                            className="min-w-0 flex-1 text-right font-mono text-[11px] text-slate-600 truncate"
-                          >
-                            {span.token}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              </>
-            )}
-          </div>
+      <section className="panel result" ref={resultRef} tabIndex={-1} aria-label="Test result">
+        <div className="panel-head"><h2><ShieldCheck/>Test result</h2>
+          {lastRun && !running && <small>{previous ? "Previous run" :
+            lastRun.result.execution_mode === "local_ai" ? "Local AI" :
+            lastRun.result.execution_mode === "live_llm" ? "Cloud AI" :
+            lastRun.result.execution_mode === "tier0_fallback_429" ? "Rate limit fallback" : "Simulation"}</small>}
         </div>
-
-        {/* Column 2: Outbound Masked Wire Payload */}
-        <div className="flex flex-col rounded-md border border-slate-200 bg-white">
-          <div className="flex items-center justify-between gap-2 border-b border-slate-200 bg-slate-50/70 px-4 py-2.5">
-            <div className="flex items-center gap-2">
-              <span className="inline-flex h-5 w-5 items-center justify-center rounded border border-slate-300 bg-white font-mono text-[11px] font-semibold text-slate-700">
-                2
-              </span>
-              <h3 className="text-xs font-semibold text-slate-900">
-                Outbound Masked Wire Payload
-              </h3>
+        <div role="status" className="sr-only">{running ? progress : lastRun ? "Decision: " + lastRun.result.egress.decision : ""}</div>
+        {error && <div className="pad"><ErrorBanner error={error} onDismiss={() => setError(null)}/></div>}
+        {running ? <div className="empty"><RefreshCw className="spin"/><h3>{progress}</h3>
+          {local.phase && <><LocalWaitTime/><Button className="secondary small" title="Cancel before submitting the proposal for a decision" onClick={local.cancel}>Stop local test</Button></>}
+        </div> :
+          lastRun ? <RequestResult {...lastRun} onOpenApprovalQueue={onOpenApprovalQueue}
+            onRepeat={() => run(true)} canRepeat={ready && !previous &&
+              (lastRun.result.execution_mode === "live_llm") === live && !!lastRun.request.simulate_429 === fallback}/> :
+          !error && <div className="empty">
+            <PrivacyArt/>
+            <h3>{onDevice ? (local.ready ? "Ready to run locally" : local.progress !== null ? "Downloading your model" : local.unsupported ? "Choose another test mode" : local.saved ? "Check memory settings" : "Choose a model to start") : live ? "Ready for a live test" : "Ready to test"}</h3>
+            <p>{onDevice ? (local.ready ? "Run the request to see what your model suggests and whether AgentAirlock allows it." :
+                local.progress !== null ? "Keep this page open. You can edit the example while the model downloads." :
+                local.unsupported ? "Try Rules only or API key in this browser." :
+                local.saved ? "Choose a smaller model or adjust your memory budget above." :
+                "Download a Q8 model above. You can also try the safety checks right away with Rules only.")
+              : live ? "Run a live test to see the masked request, your model’s proposal and the safety decision."
+              : "Run the simulation to see which details are hidden and why the action is allowed, blocked or sent for review."}</p>
+            <div className={"tip" + (exampleMatches ? " expected" : "")}>{onDevice ? <><Sparkles/>The model sees masked text and can suggest a different action. Your entered values stay the same.</> : live ? <><Sparkles/>Your AI model can propose a different action.</> :
+                exampleMatches && currentExample.expected_decision ?
+                  <><span>Expected decision</span><StatusPill value={currentExample.expected_decision}/></> :
+                  <><FlaskConical/>Simulation checks the selected action without calling an AI model.</>}
             </div>
-            {result && (
-              <ExecutionModeBadge
-                mode={result.execution_mode}
-                provider={result.proposed_action?.provider}
-              />
-            )}
-          </div>
-
-          <div className="p-4 flex-1 space-y-3">
-            {!result ? (
-              <p className="text-xs text-slate-500">
-                Zero raw PII crosses the Airlock boundary. Every outbound wire payload is
-                inspected here with 64-bit HMAC tokens and escaped literal smuggling proofs.
-              </p>
-            ) : (
-              <>
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="inline-flex items-center gap-1 rounded border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-mono text-[11px] font-medium text-emerald-800">
-                    <ShieldCheck className="h-3 w-3" />
-                    raw_pii_present: false
-                  </span>
-                  {result.ingress.escaped_literal_tokens > 0 && (
-                    <span className="inline-flex items-center gap-1 rounded border border-orange-200 bg-orange-50 px-2 py-0.5 font-mono text-[11px] font-medium text-orange-800">
-                      <ShieldAlert className="h-3 w-3" />
-                      {result.ingress.escaped_literal_tokens} smuggled token(s) escaped
-                    </span>
-                  )}
-                </div>
-
-                <div>
-                  <div className="text-[11px] font-medium text-slate-700 mb-1">
-                    Masked text transmitted upstream
-                  </div>
-                  <div className="rounded border border-slate-200 bg-slate-50/70 p-3 font-mono text-xs leading-relaxed text-slate-800 whitespace-pre-wrap break-words">
-                    {maskedParts.map((part, idx) => {
-                      if (part.kind === "plain") {
-                        return <span key={idx}>{part.text}</span>;
-                      }
-                      if (part.kind === "escaped") {
-                        return (
-                          <span
-                            key={idx}
-                            className="inline-block rounded border border-orange-300 bg-orange-50 px-1 py-0.5 font-semibold text-orange-800"
-                          >
-                            {part.text}
-                          </span>
-                        );
-                      }
-                      const isNer = (part.detector || "").toLowerCase().includes("ner");
-                      return (
-                        <span
-                          key={idx}
-                          className={`inline-block rounded border px-1 py-0.5 font-semibold ${
-                            isNer
-                              ? "border-indigo-200 bg-indigo-50 text-indigo-800"
-                              : "border-sky-200 bg-sky-50 text-sky-800"
-                          }`}
-                        >
-                          {part.text}
-                        </span>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                <div>
-                  <div className="flex items-center justify-between text-[11px] mb-1">
-                    <span className="font-medium text-slate-700">
-                      Wire JSON envelope
-                    </span>
-                    <span className="font-mono text-slate-500">
-                      confidence: {result.confidence_mode}
-                    </span>
-                  </div>
-                  <pre className="rounded border border-slate-200 bg-slate-900 text-slate-100 p-3 font-mono text-[11px] leading-relaxed overflow-x-auto max-h-56">
-                    {JSON.stringify(result.outbound_wire_payload, null, 2)}
-                  </pre>
-                </div>
-              </>
-            )}
-          </div>
-        </div>
-
-        {/* Column 3: Egress Guard & Audit Result */}
-        <div className="flex flex-col rounded-md border border-slate-200 bg-white">
-          <div className="flex items-center justify-between gap-2 border-b border-slate-200 bg-slate-50/70 px-4 py-2.5">
-            <div className="flex items-center gap-2">
-              <span className="inline-flex h-5 w-5 items-center justify-center rounded border border-slate-300 bg-white font-mono text-[11px] font-semibold text-slate-700">
-                3
-              </span>
-              <h3 className="text-xs font-semibold text-slate-900">
-                Egress Guard & Audit Result
-              </h3>
-            </div>
-            {result && <StatusPill value={result.egress.decision} />}
-          </div>
-
-          <div className="p-4 flex-1 space-y-3">
-            {!result ? (
-              <p className="text-xs text-slate-500">
-                Displays Two-Layer Capability Taint verdicts, SQL AST results, 2PC Write Queue
-                staging, W3C traceparent, and tamper-evident SHA-256 audit hash.
-              </p>
-            ) : (
-              <>
-                {/* Decision Metadata Grid */}
-                <div className="rounded border border-slate-200 bg-slate-50/60 p-3 space-y-2 text-xs">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-slate-500">Rule ID</span>
-                    <span className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[11px] font-semibold text-slate-900">
-                      {result.egress.rule_id}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-500">Capability taint triggered</span>
-                    {result.egress.taint_triggered ? (
-                      <StatusPill value="TAINTED_SOURCE" size="xs" />
-                    ) : (
-                      <span className="font-mono text-[11px] text-slate-700">false</span>
-                    )}
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-500">Proposed tool</span>
-                    <span className="font-mono text-[11px] font-medium text-slate-900">
-                      {result.proposed_action.tool_name}
-                    </span>
-                  </div>
-                  {result.egress.reason && (
-                    <p className="pt-1.5 border-t border-slate-200 text-xs text-slate-700 leading-relaxed">
-                      {result.egress.reason}
-                    </p>
-                  )}
-                </div>
-
-                {/* Evidence Spans */}
-                {result.egress.evidence_spans &&
-                  result.egress.evidence_spans.length > 0 && (
-                    <div className="space-y-1">
-                      <div className="text-[11px] font-medium text-slate-700">
-                        Data-level evidence spans
-                      </div>
-                      <div className="flex flex-wrap gap-1.5">
-                        {result.egress.evidence_spans.map((ev, idx) => (
-                          <span
-                            key={idx}
-                            className="rounded border border-rose-200 bg-rose-50 px-2 py-0.5 font-mono text-[11px] text-rose-800"
-                          >
-                            {ev}
-                          </span>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                {/* Staged 2PC Quick Link */}
-                {stagedItem && (
-                  <div className="rounded border border-amber-200 bg-amber-50/80 p-3 space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-semibold text-amber-900">
-                        Staged in 2PC Write Queue
-                      </span>
-                      <StatusPill value={stagedItem.status} size="xs" />
-                    </div>
-                    <div className="font-mono text-[11px] text-amber-900/90 break-all">
-                      item: {stagedItem.id} · key: {stagedItem.idempotency_key}
-                    </div>
-                    <button
-                      type="button"
-                      onClick={onOpenApprovalQueue}
-                      className="inline-flex items-center gap-1.5 rounded border border-amber-300 bg-white px-2.5 py-1 text-xs font-medium text-amber-900 hover:bg-amber-50 cursor-pointer"
-                    >
-                      <Shield className="h-3.5 w-3.5" />
-                      Open Approval Queue
-                      <ArrowRight className="h-3 w-3" />
-                    </button>
-                  </div>
-                )}
-
-                {/* DuckDB SQL Result Table */}
-                {sqlTable && (
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between text-[11px]">
-                      <span className="font-medium text-slate-700">
-                        DuckDB sandbox result ({sqlTable.rows.length} rows)
-                      </span>
-                      <span className="font-mono text-emerald-700">
-                        external_access=false
-                      </span>
-                    </div>
-                    <div className="overflow-x-auto rounded border border-slate-200 max-h-44">
-                      <table className="min-w-full divide-y divide-slate-200 text-left font-mono text-[11px]">
-                        <thead className="bg-slate-50 text-slate-600">
-                          <tr>
-                            {sqlTable.columns.map((col) => (
-                              <th key={col} className="px-2 py-1.5 font-semibold">
-                                {col}
-                              </th>
-                            ))}
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100 bg-white text-slate-800">
-                          {sqlTable.rows.map((row, rIdx) => (
-                            <tr key={rIdx}>
-                              {row.map((cell, cIdx) => (
-                                <td key={cIdx} className="px-2 py-1 whitespace-nowrap">
-                                  {cell === null || cell === undefined
-                                    ? "NULL"
-                                    : String(cell)}
-                                </td>
-                              ))}
-                            </tr>
-                          ))}
-                          {sqlTable.rows.length === 0 && (
-                            <tr>
-                              <td
-                                colSpan={Math.max(1, sqlTable.columns.length)}
-                                className="px-2 py-2 text-slate-500"
-                              >
-                                Query returned 0 rows.
-                              </td>
-                            </tr>
-                          )}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
-                )}
-
-                {/* Cryptographic Audit Footer */}
-                <div className="mt-auto pt-2 border-t border-slate-100 space-y-1.5 text-[11px]">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-500 shrink-0">traceparent</span>
-                    <span className="font-mono text-slate-700 truncate">
-                      {result.traceparent}
-                    </span>
-                  </div>
-                  {result.egress.audit_event?.event_hash && (
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-slate-500 shrink-0">SHA-256 hash</span>
-                      <button
-                        type="button"
-                        onClick={copyEventHash}
-                        className="inline-flex items-center gap-1 font-mono text-slate-800 hover:text-blue-700 truncate cursor-pointer"
-                        title={result.egress.audit_event.event_hash}
-                      >
-                        <span className="truncate max-w-[200px]">
-                          {result.egress.audit_event.event_hash}
-                        </span>
-                        {copiedHash ? (
-                          <Check className="h-3 w-3 text-emerald-600 shrink-0" />
-                        ) : (
-                          <Copy className="h-3 w-3 text-slate-400 shrink-0" />
-                        )}
-                      </button>
-                    </div>
-                  )}
-                </div>
-              </>
-            )}
-          </div>
-        </div>
+          </div>}
       </section>
     </div>
-  );
+  </div>;
 }

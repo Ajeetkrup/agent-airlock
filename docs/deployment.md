@@ -10,6 +10,19 @@ AgentAirlock decouples its **static Playground UI** (`apps/playground/out/`) fro
 
 > **CORS requirement:** After deploying the frontend, add its exact origin (for example `https://agent-airlock.vercel.app`) to the backend's `ALLOWED_ORIGINS` environment variable.
 
+### Local AI in the browser
+
+Serve the UI on HTTPS or localhost. The static output includes the WebAssembly runtime. The model files are downloaded directly from the publisher when a visitor chooses **Download**. Keep the UI and backend on matching versions so that `POST /v1/airlock/local-input` is available. No model files or provider credentials need to be installed on the server for this mode.
+
+The development server, `public/_headers` for Netlify and Cloudflare Pages, and `vercel.json` for Vercel configure these response headers to enable multiple CPU threads. Other static hosts can set them on the playground as well.
+
+```http
+Cross-Origin-Opener-Policy: same-origin
+Cross-Origin-Embedder-Policy: require-corp
+```
+
+Serve `.wasm` files as `application/wasm`. Without cross-origin isolation the runtime uses a single CPU thread. If you set a content security policy, ensure it permits the browser to load the local WebAssembly runtime and its blob worker, connect to your backend, and fetch the pinned model files from Hugging Face and its download redirects.
+
 ### Local Static Build Check (Windows PowerShell)
 
 Run from the repository root (`agent-airlock`):
@@ -242,8 +255,10 @@ Oracle Cloud Always Free **Ampere A1 ARM** (`VM.Standard.A1.Flex`, up to 4 OCPUs
 | `TRUSTED_PROXY_HEADER` | *(empty)* | Backend | Reverse-proxy IP header (e.g., `X-Forwarded-For`, `CF-Connecting-IP`, or `Fly-Client-IP`) used for per-IP rate limiting. For multi-hop headers such as `X-Forwarded-For`, `EdgeMiddleware` flattens all matching headers and selects the **rightmost** trusted hop (`hops[-TRUSTED_PROXY_HOPS]`) rather than the client-spoofable leftmost hop. Leave empty when directly exposed without a trusted proxy. |
 | `TRUSTED_PROXY_HOPS` | `1` | Backend | Number of trusted reverse-proxy hops counting from the right of `TRUSTED_PROXY_HEADER` (clamped to the leftmost available hop if fewer hops exist). |
 | `REVIEWER_TOKEN` | *(unset; `dev-reviewer-token` in `.env.example`)* | Backend | Shared secret checked against `X-Reviewer-Token` on `POST /v1/airlock/queue/{id}/decision`. Fail-closed (`403`) if unset, missing, or mismatched. |
-| `ENABLE_ONNX_NER` | `true` | Backend | Enables local INT8 ONNX BERT-base-NER detection (`true` / `false`). When `true`, `/ready` and all ingress/simulate/MCP endpoints fail closed (`503`) if ONNX weights fail to load. |
-| `ONNX_MODEL_DIR` | `./models/ner` (`/models/ner` in Docker) | Backend | Directory containing `model_quantized.onnx`, `tokenizer.json`, `config.json`, and `manifest.sha256`. |
+| `ENABLE_ONNX_NER` | `true` | Backend | Enables local INT8 ONNX PII NER detection (`Wismut/nym-pii-multilingual-small`, `true` / `false`). When `true`, `/ready` and all ingress/simulate/MCP endpoints fail closed (`503`) if ONNX weights fail to load. |
+| `ONNX_MODEL_DIR` | `./models/ner` (`/models/ner` in Docker) | Backend | Directory containing `model_quantized.onnx`, `tokenizer.json`, `config.json`, `model_meta.json`, and `manifest.sha256`. |
+| `ENABLE_ONNX_INJECTION` | `true` | Backend | Enables local INT8 ONNX Prompt-Injection Guard detection (`Horizon-Labs/prompt-injection-guard-small`, `true` / `false`). When `true`, `/ready` and all ingress/simulate/MCP endpoints fail closed (`503`) if weights fail to load. |
+| `INJECTION_MODEL_DIR` | `./models/injection` (`/models/injection` in Docker) | Backend | Directory containing `model_quantized.onnx`, `tokenizer.json`, `config.json`, `model_meta.json`, and `manifest.sha256`. |
 | `PII_VAULT_TTL_SECONDS` | `900` | Backend | Lifetime (in seconds) of RAM-only `PII Vault` sessions and session taint flags before expiry (`410 VAULT_EXPIRED`). |
 | `MAX_UPLOAD_BYTES` | `10485760` | Backend | Maximum HTTP request body / PDF upload size in bytes (`10 MiB`), enforced via `Content-Length` and streaming ASGI `receive()` accounting (`413` with CORS headers, even on chunked transfers). |
 | `RATE_LIMIT_CAPACITY` | `300` | Backend | Optional token-bucket burst capacity per client IP in `EdgeMiddleware`. |

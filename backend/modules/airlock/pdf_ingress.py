@@ -10,6 +10,10 @@ from typing import Any
 
 from core.bulkheads import BulkheadRuntime, PdfPoolUnavailableError
 from core.pii_vault import PiiVaultProtocol
+from modules.airlock.injection_detector import (
+    ContentInjectionResult,
+    HybridContentInjectionDetector,
+)
 from modules.airlock.pii_detector import (
     HybridPiiDetector,
     align_escaped_entities_to_raw,
@@ -43,6 +47,7 @@ class _CachedPdfDoc:
     detectors_active: list[str]
     pack_id: str
     tainted: bool
+    taint: dict[str, Any] | None = None
 
 
 class _PdfIngressCache:
@@ -136,6 +141,22 @@ class _PdfIngressCache:
                     self._total_bytes = max(0, self._total_bytes - removed.byte_size)
             return len(matching)
 
+    def update_taint(
+        self,
+        session_id: str,
+        pack_id: str,
+        pdf_cache_id: str,
+        *,
+        tainted: bool,
+        taint: dict[str, Any],
+    ) -> None:
+        key = (session_id, pack_id, pdf_cache_id)
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None:
+                entry.tainted = bool(tainted)
+                entry.taint = dict(taint)
+
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
@@ -161,6 +182,18 @@ def evict_cached_pdfs_for_session(session_id: str) -> int:
 def clear_pdf_cache() -> None:
     """Clear all cached PDF entries (intended for shutdown / deterministic testing)."""
     _PDF_CACHE.clear()
+
+
+def update_cached_pdf_taint(
+    session_id: str,
+    pack_id: str,
+    pdf_cache_id: str,
+    *,
+    tainted: bool,
+    taint: dict[str, Any],
+) -> None:
+    """Persist computed taint provenance onto a cached PDF entry for subsequent render_only turns."""
+    _PDF_CACHE.update_taint(session_id, pack_id, pdf_cache_id, tainted=tainted, taint=taint)
 
 
 def _map_worker_value_error(exc: ValueError) -> PdfIngressError:
@@ -190,8 +223,12 @@ def _mask_extracted_pdf_pages(
     vault: PiiVaultProtocol,
     session_id: str,
     suppressed_types: set[str],
+    content_detector: HybridContentInjectionDetector | None = None,
+    pack_tools: list[dict[str, Any]] | None = None,
+    content_threshold: float = 0.50,
 ) -> dict[str, Any]:
     masked_page_texts: list[str] = []
+    raw_page_texts: list[str] = []
     spans_out: list[dict[str, Any]] = []
     page_redaction_bboxes: dict[int, list[list[float]]] = {}
     total_escaped = 0
@@ -204,9 +241,11 @@ def _mask_extracted_pdf_pages(
         page_bboxes: list[list[float]] = []
         seen_page_bboxes: set[tuple[float, float, float, float]] = set()
         masked_lines: list[str] = []
+        raw_lines: list[str] = []
 
         for line in page_meta.get("lines", []):
             raw_line = str(line.get("text", ""))
+            raw_lines.append(raw_line)
             line_spans = line.get("spans") or []
 
             mask_res = detector.mask_text(
@@ -246,7 +285,17 @@ def _mask_extracted_pdf_pages(
 
         page_redaction_bboxes[p_idx] = page_bboxes
         masked_page_texts.append("\n".join(masked_lines))
+        raw_page_texts.append("\n".join(raw_lines))
         global_offset += 1
+
+    content_result: ContentInjectionResult | None = None
+    if content_detector is not None:
+        raw_doc_text = "\n\n".join(raw_page_texts)
+        content_result = content_detector.analyze(
+            raw_doc_text,
+            pack_tools=pack_tools,
+            threshold=content_threshold,
+        )
 
     return {
         "masked_text": "\n\n".join(masked_page_texts),
@@ -255,6 +304,7 @@ def _mask_extracted_pdf_pages(
         "page_redaction_bboxes": page_redaction_bboxes,
         "widgets_scanned": total_widgets_scanned,
         "detectors_active": detector.active_detectors,
+        "content_result": content_result,
     }
 
 
@@ -307,6 +357,7 @@ async def render_cached_pdf_page(
         "pdf_cache_id": pdf_cache_id,
         "cached_render": True,
         "tainted": entry.tainted,
+        "taint": dict(entry.taint) if entry.taint is not None else None,
         "pdf": {
             "page_count": entry.page_count,
             "rendered_page_index": page_index,
@@ -331,6 +382,9 @@ async def process_pdf_ingress(
     pack_id: str = "fintech",
     tainted: bool = True,
     max_pages: int = 25,
+    content_detector: HybridContentInjectionDetector | None = None,
+    pack_tools: list[dict[str, Any]] | None = None,
+    content_threshold: float = 0.50,
 ) -> dict[str, Any]:
     """Two-step isolated PDF ingress: extract/scan-check -> CPU PII mask -> single-page black-box PNG."""
     from modules.airlock import pdf_worker
@@ -376,7 +430,7 @@ async def process_pdf_ingress(
             f"Requested page_index {page_index} is out of range for {page_count}-page PDF.",
         )
 
-    # Step 2: CPU Thread Pool hybrid PII detection + vault tokenization + span-to-bbox mapping.
+    # Step 2: CPU Thread Pool hybrid PII detection + content injection scan + span-to-bbox mapping.
     masked_info = await bulkheads.run_in_cpu_pool(
         _mask_extracted_pdf_pages,
         extracted,
@@ -384,6 +438,9 @@ async def process_pdf_ingress(
         vault,
         session_id,
         suppressed_types,
+        content_detector,
+        pack_tools,
+        content_threshold,
     )
 
     # Bind cache TTL strictly to the live vault session's remaining TTL (R2-M4).
@@ -446,6 +503,7 @@ async def process_pdf_ingress(
         "pdf_cache_id": pdf_cache_id,
         "cached_render": False,
         "tainted": tainted,
+        "content_result": masked_info.get("content_result"),
         "pdf": {
             "page_count": page_count,
             "rendered_page_index": page_index,

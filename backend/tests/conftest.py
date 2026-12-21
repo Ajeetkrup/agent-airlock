@@ -13,6 +13,7 @@ import pytest
 
 BACKEND_ROOT = Path(__file__).resolve().parent.parent
 NER_MODEL_DIR = BACKEND_ROOT / "models" / "ner"
+INJECTION_MODEL_DIR = BACKEND_ROOT / "models" / "injection"
 TEST_REVIEWER_TOKEN = "test-reviewer-token-99"
 
 
@@ -297,6 +298,7 @@ async def open_airlock_client(
     monkeypatch: pytest.MonkeyPatch,
     *,
     enable_onnx_ner: bool = True,
+    enable_onnx_injection: bool = False,
     reviewer_token: str = TEST_REVIEWER_TOKEN,
     env_overrides: dict[str, str] | None = None,
 ) -> AsyncIterator[tuple[Any, httpx.AsyncClient, Path]]:
@@ -309,6 +311,8 @@ async def open_airlock_client(
     monkeypatch.setenv("REVIEWER_TOKEN", reviewer_token)
     monkeypatch.setenv("ENABLE_ONNX_NER", "true" if enable_onnx_ner else "false")
     monkeypatch.setenv("ONNX_MODEL_DIR", str(NER_MODEL_DIR))
+    monkeypatch.setenv("ENABLE_ONNX_INJECTION", "true" if enable_onnx_injection else "false")
+    monkeypatch.setenv("INJECTION_MODEL_DIR", str(INJECTION_MODEL_DIR))
     monkeypatch.setenv("PII_VAULT_TTL_SECONDS", "900")
     monkeypatch.setenv("MAX_UPLOAD_BYTES", "10485760")
     if env_overrides:

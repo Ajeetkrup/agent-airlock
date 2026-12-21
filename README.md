@@ -11,7 +11,7 @@ It ships with four real-domain packs (**Clinical Trial**, **FinTech Wire**, **SQ
 AI agents frequently ingest untrusted documents (PDFs, invoices, clinical records, incident tickets) containing both sensitive PII/PHI and subtle indirect prompt injections. AgentAirlock places a deterministic security boundary around the agent:
 
 1. **Zero Raw PII Egress:** Unstructured entities (`PERSON`, `ORG`, `LOC`) via local INT8 ONNX NER and structured entities (`SSN`, `CREDIT_CARD`, `IBAN`, `NPI`, `MRN`, `EMAIL`, `PHONE`) via ReDoS-safe checksum detectors are masked into 64-bit HMAC tokens (`<TYPE_hex16>`) stored strictly in an ephemeral RAM-only `PII Vault`. Pre-existing literal tokens in untrusted input are escaped (`[ESCAPED_TOKEN:...]`) before masking so attackers cannot smuggle fake tokens.
-2. **Control-Flow Capability Taint:** Untrusted input taints the execution flow (and the RAM session). Under taint, destructive tools (`transfer_funds`, `override_payee`, `drop_table`, `export_unmasked`) are hard-blocked regardless of phrasing, and bounded writes are forced into `STAGED` (2PC) with `tainted_source=true`.
+2. **Three-Source Capability Taint & Provenance:** AgentAirlock evaluates three independent taint sources (plus explicit manual override): **Source channel** (`input_source ∈ policy.untrusted_sources` such as `external_pdf`, `external_invoice`, `external_email`, `external_document`, `external_webhook`, `mcp_untrusted_context`), **Content detection** (local INT8 ONNX `Horizon-Labs/prompt-injection-guard-small` classifier + high-precision deterministic directive rules, zero `torch`/`transformers`), and **Session inheritance** (sticky RAM-vault taint history across follow-up requests in the same session). Under taint, destructive tools (`transfer_funds`, `override_payee`, `drop_table`, `export_unmasked`) are hard-blocked regardless of phrasing, bounded writes are forced into `STAGED` (2PC) with `tainted_source=true`, and every response returns an auditable `TaintAssessment` explaining every trigger.
 3. **Tier-0 Deterministic Gates:** Exact `Decimal` amount limits, `sqlglot` AST single-`SELECT` table allowlists, and locked in-memory DuckDB sandboxes (`enable_external_access=false`, `lock_configuration=true`) operate even with no LLM key or during upstream HTTP `429` rate limits.
 4. **Atomic 2PC & Tamper-Evident Audit Ledger:** Write staging (`UNIQUE(pack_id, idempotency_key)`), reviewer decisions (`WHERE id = ... AND status = 'PENDING' RETURNING *`), and SHA-256 hash-chained `audit_events` commit inside a single serialized transaction (SQLite WAL locally or PostgreSQL with `pg_advisory_xact_lock`).
 
@@ -38,7 +38,8 @@ The table below uses simplified, unambiguous technical definitions for every Age
 | --- | --- |
 | **EdgeMiddleware** | Pure ASGI middleware that assigns a W3C `traceparent`, strips all `X-LLM-Key` headers from the ASGI scope into request-scoped `ContextVar` storage, limits request rates per client IP (using the rightmost trusted proxy hop when `TRUSTED_PROXY_HEADER` is configured) in a bounded LRU table, and rejects payloads larger than `MAX_UPLOAD_BYTES` with HTTP `413`. |
 | **Airlock Ingress** | The input security pipeline that escapes literal token strings, detects unstructured and structured PII, stores raw values in the `PII Vault`, and outputs masked text and redaction coordinates. |
-| **ONNX NER Engine** | A local INT8 quantized BERT-base-NER model that runs inside `onnxruntime` without `torch` or `transformers`. It detects `PERSON`, `ORG`, and `LOC` spans using a 512-token sliding window. |
+| **ONNX NER Engine** | A local INT8 quantized `Wismut/nym-pii-multilingual-small` (MIT, ModernBERT 8,192-token context, optional `--variant base`) PII NER model running inside `onnxruntime` + `tokenizers` without `torch` or `transformers`. It detects unstructured `PERSON`, `ORG`, and `LOC` spans across 23 languages and structured documents with strict BIO/subword boundary decoding. |
+| **ONNX Prompt-Injection Guard** | A local INT8 quantized `Horizon-Labs/prompt-injection-guard-small` (Apache-2.0, optional `--variant edge` 80M Wolf Defender alternative) classifier running in `onnxruntime` + `tokenizers` alongside deterministic directive rules to detect indirect prompt injections without network calls or `torch`/`transformers`. |
 | **Regex/Checksum Detector** | A linear-time deterministic detector that validates `CREDIT_CARD` (Luhn), `IBAN` (mod-97), `SSN`, `NPI` (80840 Luhn), `MRN`, `EMAIL`, and `PHONE` spans. |
 | **PII Vault** | A RAM-only, thread-safe, bounded LRU and TTL store that maps server-minted sessions to 64-bit HMAC tokens (`<TYPE_hex16>`) and session taint state. It never writes raw PII to disk and detokenizes permitted fields only for authorized reviewers while the session is live. |
 | **PDF Pool** | A `spawn`-isolated single-worker `ProcessPoolExecutor` (recycled every 25 tasks and automatically killed/recreated after a crash or timeout) that parses PDFs in a pure `pymupdf` leaf worker, blocks encrypted/oversized/hybrid-scanned/unsafe PDFs, and renders single redacted pages at `<= 120 DPI`. |
@@ -71,12 +72,15 @@ Run from the repository root (`agent-airlock`):
 Set-Location backend
 uv sync --dev
 uv run python scripts/download_ner_model.py --out ./models/ner
+uv run python scripts/download_injection_model.py --out ./models/injection
 
 $env:ENABLED_MODULES = "airlock"
 $env:REVIEWER_TOKEN = "dev-reviewer-token"
 $env:ALLOWED_ORIGINS = "http://localhost:3000,http://127.0.0.1:3000"
 $env:ENABLE_ONNX_NER = "true"
 $env:ONNX_MODEL_DIR = "./models/ner"
+$env:ENABLE_ONNX_INJECTION = "true"
+$env:INJECTION_MODEL_DIR = "./models/injection"
 uv run uvicorn main:app --host 127.0.0.1 --port 8000 --workers 1
 ```
 
@@ -114,14 +118,35 @@ Test-Path .\out\index.html
 
 ---
 
+## Test with a local AI model
+
+1. Open **Test a request → Local AI** on localhost or HTTPS. Keep the AgentAirlock backend running.
+2. Choose a model or use the recommendation. **Memory & storage** lets you set the amount of RAM you can spare. When the browser reports total RAM, the playground budgets half of that estimate. Otherwise it starts with the smallest model. It cannot measure free RAM directly.
+3. Click **Download** and leave the page open. The browser downloads the selected Q8 file from a pinned Hugging Face revision and verifies its size and SHA-256 before saving it. No API key is needed.
+4. Choose an example or write a request, then click **Run local AI**. The first run loads the model into memory. Speed varies by CPU. The result shows the model’s proposed action and the server’s decision.
+
+| Q8 model and license | Download | Suggested free RAM |
+| --- | ---: | ---: |
+| [LFM3 1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF) | 1.85 GB | 4 GB |
+| [Qwen2.5 0.5B Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF) | 676 MB | 2 GB |
+| [LFM2.5 350M](https://huggingface.co/LiquidAI/LFM2.5-350M-GGUF) | 379 MB | 1.5 GB |
+
+These RAM budgets are estimates. A modern browser with WebAssembly, workers and origin-private file storage is required. Downloads belong to this browser profile and site address, including its port. Under **Memory & storage**, **Free memory** unloads a running model and **Remove** deletes the selected download. Clearing site data also removes saved models.
+
+**What leaves the browser?** The configured AgentAirlock server receives the original request to mask detected personal data. A browser worker runs the model on the masked input. The server checks the proposed action against the submitted values and active rules, then records the decision. Local AI makes no cloud model calls. PDF checks still use the dedicated server-side PDF processor. Use sample data because detection can miss details.
+
+**API key** uses a supported cloud provider. **Rules only** runs the existing checks without a model download. If local inference fails, the playground shows an error and lets you choose how to proceed.
+
+---
+
 ## Domain Pack Demo Links
 
 Open the Playground UI directly on any of the four pre-seeded domain packs:
 
-- **Clinical Trial Pack:** `http://localhost:3000/?pack=clinical`
-- **FinTech Wire Pack:** `http://localhost:3000/?pack=fintech`
-- **SQL Analytics Pack:** `http://localhost:3000/?pack=sql`
-- **Ops Incident Pack:** `http://localhost:3000/?pack=ops`
+- **Patient records** `http://localhost:3000/?pack=clinical`
+- **Bank payments** `http://localhost:3000/?pack=fintech`
+- **Database queries** `http://localhost:3000/?pack=sql`
+- **Service outages** `http://localhost:3000/?pack=ops`
 
 ---
 

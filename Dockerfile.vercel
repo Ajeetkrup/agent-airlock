@@ -1,0 +1,63 @@
+# syntax=docker/dockerfile:1
+FROM node:22-slim AS ui-builder
+
+WORKDIR /ui
+COPY apps/playground/package.json apps/playground/package-lock.json ./
+RUN npm ci
+COPY apps/playground/ ./
+ENV NEXT_PUBLIC_BACKEND_URL="same-origin"
+RUN npm run build
+
+FROM python:3.12-slim
+
+COPY --from=ghcr.io/astral-sh/uv:0.12.19 /uv /uvx /usr/local/bin/
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates libgomp1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 airlock \
+    && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin airlock \
+    && mkdir -p /app /app/static /data /models/ner /models/injection \
+    && chown root:root /app /app/static /models/ner /models/injection \
+    && chmod 755 /app /app/static /models/ner /models/injection \
+    && chown airlock:airlock /data \
+    && chmod 1777 /data
+
+WORKDIR /app
+
+COPY backend/pyproject.toml backend/uv.lock ./
+RUN uv sync --frozen --no-dev --no-install-project \
+    && chmod -R a+rX /app/.venv
+
+ENV PATH="/app/.venv/bin:$PATH" \
+    PYTHONUNBUFFERED="1" \
+    PYTHONDONTWRITEBYTECODE="1" \
+    ENABLED_MODULES="airlock" \
+    SQLITE_PATH="/tmp/airlock.db" \
+    STATIC_UI_DIR="/app/static" \
+    ENABLE_ONNX_NER="true" \
+    ONNX_MODEL_DIR="/models/ner" \
+    ENABLE_ONNX_INJECTION="true" \
+    INJECTION_MODEL_DIR="/models/injection" \
+    TRUSTED_PROXY_HEADER="X-Forwarded-For" \
+    TRUSTED_PROXY_HOPS="1" \
+    PORT="8000"
+
+COPY backend/scripts/download_ner_model.py backend/scripts/download_injection_model.py ./scripts/
+RUN python scripts/download_ner_model.py --out /models/ner \
+    && python scripts/download_injection_model.py --out /models/injection \
+    && chown -R root:root /models/ner /models/injection \
+    && chmod -R a+rX /models/ner /models/injection
+
+COPY backend/main.py ./main.py
+COPY backend/core ./core
+COPY backend/modules ./modules
+COPY --from=ui-builder /ui/out /app/static
+RUN chown -R root:root /app \
+    && chmod -R a+rX /app
+
+USER airlock
+
+EXPOSE 8000
+
+CMD ["sh", "-c", "exec uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1"]

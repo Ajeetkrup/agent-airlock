@@ -194,6 +194,21 @@
           "content": {
             "application/json": {
               "schema": {
+                "$defs": {
+                  "InputSource": {
+                    "enum": [
+                      "user_prompt",
+                      "external_pdf",
+                      "external_email",
+                      "external_invoice",
+                      "external_document",
+                      "external_webhook",
+                      "mcp_untrusted_context"
+                    ],
+                    "title": "InputSource",
+                    "type": "string"
+                  }
+                },
                 "properties": {
                   "pack_id": {
                     "default": "fintech",
@@ -255,6 +270,16 @@
                     ],
                     "title": "Tainted"
                   },
+                  "input_source": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/InputSource"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
                   "session_id": {
                     "anyOf": [
                       {
@@ -290,7 +315,19 @@
                   },
                   "tainted": {
                     "type": "boolean",
-                    "default": true
+                    "default": false
+                  },
+                  "input_source": {
+                    "type": "string",
+                    "enum": [
+                      "user_prompt",
+                      "external_pdf",
+                      "external_email",
+                      "external_invoice",
+                      "external_document",
+                      "external_webhook",
+                      "mcp_untrusted_context"
+                    ]
                   },
                   "session_id": {
                     "type": "string"
@@ -301,6 +338,48 @@
                   "text": {
                     "type": "string"
                   }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/airlock/local-input": {
+      "post": {
+        "tags": [
+          "airlock"
+        ],
+        "summary": "Local Input",
+        "description": "Mask input for a browser model without making a decision or staging a change.",
+        "operationId": "local_input_v1_airlock_local_input_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SimulateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MaskedModelInput"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -861,6 +940,33 @@
         ],
         "title": "AuditListResponse"
       },
+      "BrowserProposal": {
+        "properties": {
+          "model": {
+            "type": "string",
+            "enum": [
+              "LFM3-1.7B-Q8_0",
+              "qwen2.5-0.5b-instruct-q8_0",
+              "LFM2.5-350M-Q8_0"
+            ],
+            "title": "Model"
+          },
+          "tool_name": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Tool Name"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "model",
+          "tool_name"
+        ],
+        "title": "BrowserProposal",
+        "description": "Untrusted client selection. A browser cannot submit a decision or override arguments."
+      },
       "EgressResultOut": {
         "properties": {
           "decision": {
@@ -882,6 +988,9 @@
           "tainted_source": {
             "type": "boolean",
             "title": "Tainted Source"
+          },
+          "taint": {
+            "$ref": "#/components/schemas/TaintAssessment"
           },
           "evidence_spans": {
             "items": {
@@ -970,6 +1079,9 @@
             "title": "Session Tainted",
             "default": false
           },
+          "taint": {
+            "$ref": "#/components/schemas/TaintAssessment"
+          },
           "escaped_literal_tokens": {
             "type": "integer",
             "title": "Escaped Literal Tokens"
@@ -1025,6 +1137,68 @@
           "detectors_active"
         ],
         "title": "IngressResponse"
+      },
+      "InputSource": {
+        "type": "string",
+        "enum": [
+          "user_prompt",
+          "external_pdf",
+          "external_email",
+          "external_invoice",
+          "external_document",
+          "external_webhook",
+          "mcp_untrusted_context"
+        ],
+        "title": "InputSource"
+      },
+      "MaskedModelInput": {
+        "properties": {
+          "pack_id": {
+            "type": "string",
+            "title": "Pack Id"
+          },
+          "masked_input": {
+            "type": "string",
+            "title": "Masked Input"
+          },
+          "tainted": {
+            "type": "boolean",
+            "title": "Tainted"
+          },
+          "taint": {
+            "$ref": "#/components/schemas/TaintAssessment"
+          },
+          "tool_name": {
+            "type": "string",
+            "title": "Tool Name"
+          },
+          "args_masked": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Args Masked"
+          },
+          "sql_query": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sql Query"
+          }
+        },
+        "type": "object",
+        "required": [
+          "pack_id",
+          "masked_input",
+          "tainted",
+          "tool_name",
+          "args_masked",
+          "sql_query"
+        ],
+        "title": "MaskedModelInput"
       },
       "PackDetailResponse": {
         "properties": {
@@ -1415,6 +1589,33 @@
             "type": "string",
             "title": "Onnx Ner"
           },
+          "onnx_ner_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Onnx Ner Model"
+          },
+          "onnx_injection": {
+            "type": "string",
+            "title": "Onnx Injection",
+            "default": "disabled"
+          },
+          "onnx_injection_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Onnx Injection Model"
+          },
           "pdf_pool": {
             "type": "string",
             "title": "Pdf Pool"
@@ -1527,6 +1728,25 @@
             "type": "boolean",
             "title": "Tainted"
           },
+          "input_source": {
+            "type": "string",
+            "title": "Input Source",
+            "default": "user_prompt"
+          },
+          "baseline_taint_origins": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Baseline Taint Origins"
+          },
+          "candidate_taint_origins": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Candidate Taint Origins"
+          },
           "amount": {
             "anyOf": [
               {
@@ -1609,6 +1829,16 @@
       },
       "SimulateRequest": {
         "properties": {
+          "local_proposal": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BrowserProposal"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "pack_id": {
             "type": "string",
             "title": "Pack Id",
@@ -1623,6 +1853,10 @@
             "type": "boolean",
             "title": "Tainted",
             "default": false
+          },
+          "input_source": {
+            "$ref": "#/components/schemas/InputSource",
+            "default": "user_prompt"
           },
           "tool_name": {
             "anyOf": [
@@ -1706,6 +1940,9 @@
             "title": "Session Tainted",
             "default": false
           },
+          "taint": {
+            "$ref": "#/components/schemas/TaintAssessment"
+          },
           "execution_mode": {
             "type": "string",
             "title": "Execution Mode"
@@ -1785,6 +2022,136 @@
           "row_count"
         ],
         "title": "SqlResultOut"
+      },
+      "TaintAssessment": {
+        "properties": {
+          "effective_tainted": {
+            "type": "boolean",
+            "title": "Effective Tainted",
+            "default": false
+          },
+          "input_source": {
+            "$ref": "#/components/schemas/InputSource",
+            "default": "user_prompt"
+          },
+          "manual_flag": {
+            "type": "boolean",
+            "title": "Manual Flag",
+            "default": false
+          },
+          "source_tainted": {
+            "type": "boolean",
+            "title": "Source Tainted",
+            "default": false
+          },
+          "content_tainted": {
+            "type": "boolean",
+            "title": "Content Tainted",
+            "default": false
+          },
+          "session_inherited": {
+            "type": "boolean",
+            "title": "Session Inherited",
+            "default": false
+          },
+          "content_score": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Content Score"
+          },
+          "content_detectors_active": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Content Detectors Active"
+          },
+          "reasons": {
+            "items": {
+              "$ref": "#/components/schemas/TaintReason"
+            },
+            "type": "array",
+            "title": "Reasons"
+          }
+        },
+        "type": "object",
+        "title": "TaintAssessment"
+      },
+      "TaintOrigin": {
+        "type": "string",
+        "enum": [
+          "manual_flag",
+          "source_channel",
+          "content_detected",
+          "session_inherited"
+        ],
+        "title": "TaintOrigin"
+      },
+      "TaintReason": {
+        "properties": {
+          "origin": {
+            "$ref": "#/components/schemas/TaintOrigin"
+          },
+          "code": {
+            "type": "string",
+            "title": "Code"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "detail": {
+            "type": "string",
+            "title": "Detail"
+          },
+          "detector": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detector"
+          },
+          "score": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Score"
+          },
+          "inherited_from_origins": {
+            "items": {
+              "$ref": "#/components/schemas/TaintOrigin"
+            },
+            "type": "array",
+            "title": "Inherited From Origins"
+          }
+        },
+        "type": "object",
+        "required": [
+          "origin",
+          "code",
+          "label",
+          "detail"
+        ],
+        "title": "TaintReason"
       },
       "ValidationError": {
         "properties": {

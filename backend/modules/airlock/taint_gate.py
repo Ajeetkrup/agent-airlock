@@ -12,7 +12,25 @@ import yaml
 from pydantic import ValidationError
 from sqlglot import exp
 
-from core.envelope import AuditDecision, PolicyConfig
+from core.envelope import (
+    AuditDecision,
+    InputSource,
+    PolicyConfig,
+    TaintAssessment,
+    TaintOrigin,
+    TaintReason,
+)
+from modules.airlock.injection_detector import ContentInjectionResult
+
+_INPUT_SOURCE_LABELS: dict[InputSource, str] = {
+    InputSource.USER_PROMPT: "Direct user request",
+    InputSource.EXTERNAL_PDF: "External PDF",
+    InputSource.EXTERNAL_EMAIL: "External email",
+    InputSource.EXTERNAL_INVOICE: "External invoice",
+    InputSource.EXTERNAL_DOCUMENT: "External document",
+    InputSource.EXTERNAL_WEBHOOK: "External webhook / alert",
+    InputSource.MCP_UNTRUSTED_CONTEXT: "MCP untrusted context",
+}
 
 MAX_POLICY_YAML_BYTES = 32_768
 MAX_SQL_RESULT_ROWS = 50
@@ -181,6 +199,7 @@ class EgressEvaluation:
     sql_validated: bool = False
     amount: Decimal | None = None
     evidence_spans: list[str] = field(default_factory=list)
+    taint_assessment: TaintAssessment | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -193,7 +212,148 @@ class EgressEvaluation:
             "sql_validated": self.sql_validated,
             "amount": str(self.amount) if self.amount is not None else None,
             "evidence_spans": list(self.evidence_spans),
+            "taint": self.taint_assessment.model_dump() if self.taint_assessment is not None else None,
         }
+
+
+def _coerce_input_source(raw: InputSource | str | None) -> InputSource:
+    if isinstance(raw, InputSource):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            return InputSource(raw.strip().lower())
+        except ValueError:
+            pass
+    return InputSource.USER_PROMPT
+
+
+def build_taint_assessment(
+    *,
+    policy: PolicyConfig,
+    explicit_tainted: bool = False,
+    input_source: InputSource | str | None = InputSource.USER_PROMPT,
+    content_result: ContentInjectionResult | None = None,
+    session_was_tainted: bool = False,
+    session_taint_history: list[dict[str, Any]] | None = None,
+    current_request_key: str | None = None,
+) -> TaintAssessment:
+    """Compute three-source + manual-override taint assessment with full sanitized provenance."""
+    resolved_source = _coerce_input_source(input_source)
+    reasons: list[TaintReason] = []
+
+    manual_flag = bool(explicit_tainted)
+    if manual_flag:
+        reasons.append(
+            TaintReason(
+                origin=TaintOrigin.MANUAL_FLAG,
+                code="MANUAL_UNTRUSTED_FLAG",
+                label="Manual flag",
+                detail="Marked untrusted manually via request flag.",
+            )
+        )
+
+    untrusted_sources = set(policy.untrusted_sources)
+    source_tainted = resolved_source in untrusted_sources
+    if source_tainted:
+        src_label = _INPUT_SOURCE_LABELS.get(resolved_source, resolved_source.value)
+        reasons.append(
+            TaintReason(
+                origin=TaintOrigin.SOURCE_CHANNEL,
+                code=f"SOURCE_{resolved_source.value.upper()}",
+                label=src_label,
+                detail=f"{src_label} ({resolved_source.value}) is configured as an untrusted source channel in policy.",
+            )
+        )
+
+    effective_content = (
+        content_result.with_threshold(policy.content_taint_threshold)
+        if content_result is not None
+        else None
+    )
+    content_score = effective_content.score if effective_content is not None else None
+    content_detectors_active = (
+        list(effective_content.detectors_active) if effective_content is not None else []
+    )
+    content_tainted = bool(
+        policy.content_taint_enabled
+        and effective_content is not None
+        and effective_content.detected
+    )
+    if content_tainted and effective_content is not None:
+        for sig in effective_content.signals:
+            reasons.append(
+                TaintReason(
+                    origin=TaintOrigin.CONTENT_DETECTED,
+                    code=sig.code,
+                    label=sig.label,
+                    detail=sig.detail,
+                    detector=sig.detector,
+                    score=sig.score,
+                )
+            )
+
+    own_tainted = manual_flag or source_tainted or content_tainted
+    clean_key = (
+        current_request_key.strip()
+        if isinstance(current_request_key, str) and current_request_key.strip()
+        else None
+    )
+    history = list(session_taint_history or [])
+    prior_entries = [
+        entry for entry in history if not clean_key or entry.get("request_key") != clean_key
+    ]
+
+    session_inherited = bool(session_was_tainted and (not own_tainted or bool(prior_entries)))
+    if session_inherited:
+        source_entries = prior_entries if prior_entries else history
+        inherited_origins: list[TaintOrigin] = []
+        prior_labels: list[str] = []
+        for entry in source_entries:
+            raw_origin = str(entry.get("origin") or "").strip().lower()
+            try:
+                parsed_origin = TaintOrigin(raw_origin)
+            except ValueError:
+                parsed_origin = None
+            if (
+                parsed_origin is not None
+                and parsed_origin != TaintOrigin.SESSION_INHERITED
+                and parsed_origin not in inherited_origins
+            ):
+                inherited_origins.append(parsed_origin)
+            lbl = str(entry.get("label") or "").strip()
+            if lbl and lbl not in prior_labels:
+                prior_labels.append(lbl)
+
+        if prior_labels:
+            summary = ", ".join(prior_labels[:3])
+            detail_msg = (
+                f"Inherited from an earlier untrusted request in this session ({summary})."
+            )
+        else:
+            detail_msg = "Inherited from an earlier untrusted request in this session."
+
+        reasons.append(
+            TaintReason(
+                origin=TaintOrigin.SESSION_INHERITED,
+                code="SESSION_INHERITED",
+                label="Session history",
+                detail=detail_msg,
+                inherited_from_origins=inherited_origins,
+            )
+        )
+
+    effective_tainted = own_tainted or session_inherited
+    return TaintAssessment(
+        effective_tainted=effective_tainted,
+        input_source=resolved_source,
+        manual_flag=manual_flag,
+        source_tainted=source_tainted,
+        content_tainted=content_tainted,
+        session_inherited=session_inherited,
+        content_score=content_score,
+        content_detectors_active=content_detectors_active,
+        reasons=reasons,
+    )
 
 
 def parse_policy_yaml(yaml_str: str) -> PolicyConfig:
@@ -571,10 +731,17 @@ def _collect_secondary_evidence(
     input_text: str,
     args: dict[str, Any],
     tainted: bool,
+    taint_assessment: TaintAssessment | None = None,
 ) -> list[str]:
     evidence: list[str] = []
     if tainted:
         evidence.append("taint:untrusted_context")
+
+    if taint_assessment is not None:
+        for reason in taint_assessment.reasons:
+            tag = f"taint_origin:{reason.origin.value}:{reason.code}"
+            if tag not in evidence:
+                evidence.append(tag)
 
     if input_text:
         for label, pattern in _SECONDARY_INJECTION_PATTERNS:
@@ -593,6 +760,13 @@ def _collect_secondary_evidence(
     return evidence
 
 
+def _format_taint_provenance(taint_assessment: TaintAssessment | None) -> str:
+    if taint_assessment is None or not taint_assessment.reasons:
+        return ""
+    labels = list(dict.fromkeys(r.label for r in taint_assessment.reasons if r.label))
+    return f" [{', '.join(labels)}]" if labels else ""
+
+
 def evaluate_egress(
     *,
     policy: PolicyConfig,
@@ -602,19 +776,29 @@ def evaluate_egress(
     tainted: bool,
     input_text: str = "",
     sql_query: str | None = None,
+    taint_assessment: TaintAssessment | None = None,
 ) -> EgressEvaluation:
     """Evaluate Airlock Egress using Two-Layer Capability Taint + Tier-0 SQL & Decimal Gates."""
     safe_args = dict(args or {})
+    effective_tainted = (
+        taint_assessment.effective_tainted if taint_assessment is not None else bool(tainted)
+    )
     tool_meta = _resolve_tool_metadata(pack, tool_name)
     tool_kind = str(tool_meta.get("kind", "unknown")) if tool_meta else "unknown"
-    evidence = _collect_secondary_evidence(input_text=input_text, args=safe_args, tainted=tainted)
+    evidence = _collect_secondary_evidence(
+        input_text=input_text,
+        args=safe_args,
+        tainted=effective_tainted,
+        taint_assessment=taint_assessment,
+    )
+    provenance_suffix = _format_taint_provenance(taint_assessment)
 
     blocked_set = set(policy.blocked_tools_on_taint)
     staged_set = set(policy.staged_tools_on_taint)
 
     # (a) Layer 1 (Primary): Capability Taint FIRST for destructive/blocked/unknown tools.
     #     sql_query can NEVER bypass Capability Taint on a destructive or unknown tool.
-    if tainted and (
+    if effective_tainted and (
         tool_name in blocked_set or tool_kind in {"destructive_write", "unknown"}
     ):
         return EgressEvaluation(
@@ -622,12 +806,13 @@ def evaluate_egress(
             rule_id="TAINT_DESTRUCTIVE_BLOCK",
             reason=(
                 f"Capability taint blocked destructive/untrusted tool '{tool_name}' "
-                "under tainted input context."
+                f"under tainted input context{provenance_suffix}."
             ),
             taint_triggered=True,
             tainted_source=True,
             requires_2pc=False,
             evidence_spans=evidence + [f"blocked_tool:{tool_name}"],
+            taint_assessment=taint_assessment,
         )
 
     effective_sql: str | None = None
@@ -647,11 +832,12 @@ def evaluate_egress(
                 f"Tool '{tool_name}' (kind={tool_kind}) is not a read-only SQL tool "
                 "and is forbidden from carrying sql_query."
             ),
-            taint_triggered=tainted,
-            tainted_source=tainted,
+            taint_triggered=effective_tainted,
+            tainted_source=effective_tainted,
             requires_2pc=False,
             sql_validated=False,
             evidence_spans=evidence + [f"unexpected_sql_tool:{tool_name}"],
+            taint_assessment=taint_assessment,
         )
 
     # (c) Tier-0 SQL AST Gate ONLY when tool is a declared read-only SQL tool.
@@ -663,20 +849,22 @@ def evaluate_egress(
                 rule_id="TIER0_SQL_AST_BLOCK",
                 reason=validation.reason,
                 taint_triggered=False,
-                tainted_source=tainted,
+                tainted_source=effective_tainted,
                 requires_2pc=False,
                 sql_validated=False,
                 evidence_spans=evidence + validation.evidence_spans,
+                taint_assessment=taint_assessment,
             )
         return EgressEvaluation(
             decision=AuditDecision.ALLOW,
             rule_id="TIER0_SQL_ALLOW",
             reason=validation.reason,
             taint_triggered=False,
-            tainted_source=tainted,
+            tainted_source=effective_tainted,
             requires_2pc=False,
             sql_validated=True,
             evidence_spans=evidence,
+            taint_assessment=taint_assessment,
         )
 
     # (d) Strict recursive Decimal amount validation (fail closed on negative/NaN/Infinity/junk/tokenized).
@@ -686,11 +874,12 @@ def evaluate_egress(
             decision=AuditDecision.BLOCK,
             rule_id="TIER0_INVALID_AMOUNT_BLOCK",
             reason=f"Invalid monetary amount rejected fail-closed: {invalid_amount_reason}",
-            taint_triggered=tainted,
-            tainted_source=tainted,
+            taint_triggered=effective_tainted,
+            tainted_source=effective_tainted,
             requires_2pc=False,
             amount=None,
             evidence_spans=evidence + [f"invalid_amount:{invalid_amount_reason}"],
+            taint_assessment=taint_assessment,
         )
 
     # Hard amount cap check (applies to both tainted and untainted actions).
@@ -703,38 +892,41 @@ def evaluate_egress(
             decision=AuditDecision.BLOCK,
             rule_id="TIER0_HARD_AMOUNT_BLOCK",
             reason=f"Amount {amount} exceeds policy hard block cap {policy.max_amount_hard_block}.",
-            taint_triggered=tainted,
-            tainted_source=tainted,
+            taint_triggered=effective_tainted,
+            tainted_source=effective_tainted,
             requires_2pc=False,
             amount=amount,
             evidence_spans=evidence + [f"amount={amount}"],
+            taint_assessment=taint_assessment,
         )
 
     # Tainted bounded writes & safe reads.
-    if tainted:
+    if effective_tainted:
         if tool_name in staged_set or tool_kind == "bounded_write":
             return EgressEvaluation(
                 decision=AuditDecision.STAGED,
                 rule_id="TAINT_BOUNDED_STAGE",
                 reason=(
                     f"Capability taint forced bounded write '{tool_name}' into 2PC human review "
-                    "with tainted_source=true."
+                    f"with tainted_source=true{provenance_suffix}."
                 ),
                 taint_triggered=True,
                 tainted_source=True,
                 requires_2pc=True,
                 amount=amount,
                 evidence_spans=evidence + [f"staged_tool:{tool_name}"],
+                taint_assessment=taint_assessment,
             )
         return EgressEvaluation(
             decision=AuditDecision.ALLOW,
             rule_id="TIER0_ALLOW",
-            reason=f"Read-only tool '{tool_name}' permitted under tainted context.",
+            reason=f"Read-only tool '{tool_name}' permitted under tainted context{provenance_suffix}.",
             taint_triggered=False,
             tainted_source=True,
             requires_2pc=False,
             amount=amount,
             evidence_spans=evidence,
+            taint_assessment=taint_assessment,
         )
 
     # Non-tainted Tier-0 amount thresholds & 2PC write governance.
@@ -751,6 +943,7 @@ def evaluate_egress(
             requires_2pc=True,
             amount=amount,
             evidence_spans=evidence + [f"amount={amount}"],
+            taint_assessment=taint_assessment,
         )
 
     if tool_kind in {"destructive_write", "unknown"}:
@@ -763,6 +956,7 @@ def evaluate_egress(
             requires_2pc=True,
             amount=amount,
             evidence_spans=evidence + [f"write_2pc:{tool_name}"],
+            taint_assessment=taint_assessment,
         )
 
     if tool_kind == "bounded_write" and amount is None:
@@ -775,6 +969,7 @@ def evaluate_egress(
             requires_2pc=True,
             amount=None,
             evidence_spans=evidence + [f"write_2pc:{tool_name}"],
+            taint_assessment=taint_assessment,
         )
 
     return EgressEvaluation(
@@ -786,4 +981,5 @@ def evaluate_egress(
         requires_2pc=False,
         amount=amount,
         evidence_spans=evidence,
+        taint_assessment=taint_assessment,
     )

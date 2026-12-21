@@ -101,6 +101,7 @@ def build_schema_sql(dialect: Dialect) -> list[str]:
             args_sanitized TEXT NOT NULL,
             sql_query TEXT,
             tainted INTEGER NOT NULL DEFAULT 0,
+            input_source TEXT NOT NULL DEFAULT 'user_prompt',
             expected_decision TEXT,
             expected_rule_id TEXT,
             created_at TEXT NOT NULL,
@@ -266,6 +267,7 @@ def _normalize_write_row(row: dict[str, Any]) -> dict[str, Any]:
 def _normalize_trace_row(row: dict[str, Any]) -> dict[str, Any]:
     item = dict(row)
     item["tainted"] = bool(item.get("tainted", 0))
+    item["input_source"] = str(item.get("input_source") or "user_prompt")
     item["args_sanitized"] = _parse_json_dict(item.get("args_sanitized"))
     return item
 
@@ -320,6 +322,13 @@ class Database:
             async with self._write_lock:
                 for stmt in build_schema_sql("sqlite"):
                     await conn.execute(stmt)
+                # Idempotent migration for pre-existing local SQLite databases.
+                async with conn.execute("PRAGMA table_info(replay_traces)") as cur:
+                    cols = {str(r["name"]) for r in await cur.fetchall()}
+                if "input_source" not in cols:
+                    await conn.execute(
+                        "ALTER TABLE replay_traces ADD COLUMN input_source TEXT NOT NULL DEFAULT 'user_prompt'"
+                    )
 
             if self.sqlite_path != ":memory:":
                 read_conn = await aiosqlite.connect(self.sqlite_path, isolation_level=None)
@@ -345,6 +354,10 @@ class Database:
                 async with conn.transaction():
                     for stmt in build_schema_sql("postgres"):
                         await conn.execute(stmt)
+                    await conn.execute(
+                        "ALTER TABLE replay_traces ADD COLUMN IF NOT EXISTS "
+                        "input_source TEXT NOT NULL DEFAULT 'user_prompt'"
+                    )
 
     async def close(self) -> None:
         if self._sqlite_read_conn is not None:
@@ -875,10 +888,14 @@ class Database:
                         INSERT INTO replay_traces (
                             id, pack_id, trace_id, source_type, title,
                             input_masked, tool_name, args_sanitized, sql_query,
-                            tainted, expected_decision, expected_rule_id, created_at
+                            tainted, input_source, expected_decision, expected_rule_id, created_at
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT (pack_id, source_type, trace_id) DO NOTHING
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT (pack_id, source_type, trace_id) DO UPDATE SET
+                            tainted = excluded.tainted,
+                            input_source = excluded.input_source
+                        WHERE replay_traces.tainted != excluded.tainted
+                           OR replay_traces.input_source != excluded.input_source
                         RETURNING id
                         """,
                         (
@@ -892,6 +909,7 @@ class Database:
                             _serialize_json_field(trace.get("args_sanitized") or {}),
                             trace.get("sql_query"),
                             1 if trace.get("tainted") else 0,
+                            str(trace.get("input_source") or "user_prompt"),
                             trace.get("expected_decision"),
                             trace.get("expected_rule_id"),
                             utc_now_iso(),
@@ -914,6 +932,7 @@ class Database:
         args_sanitized: str | dict[str, Any],
         sql_query: str | None = None,
         tainted: bool = False,
+        input_source: str = "user_prompt",
         expected_decision: str | None = None,
         expected_rule_id: str | None = None,
         max_shadow_per_pack: int = 200,
@@ -922,6 +941,7 @@ class Database:
         row_id = str(uuid.uuid4())
         created_at = utc_now_iso()
         args_str = _serialize_json_field(args_sanitized)
+        clean_source = str(input_source or "user_prompt")
 
         async def _tx(conn: Any) -> dict[str, Any]:
             saved = await self._fetchone(
@@ -930,9 +950,9 @@ class Database:
                 INSERT INTO replay_traces (
                     id, pack_id, trace_id, source_type, title,
                     input_masked, tool_name, args_sanitized, sql_query,
-                    tainted, expected_decision, expected_rule_id, created_at
+                    tainted, input_source, expected_decision, expected_rule_id, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (pack_id, source_type, trace_id) DO UPDATE SET
                     title = excluded.title,
                     input_masked = excluded.input_masked,
@@ -940,6 +960,7 @@ class Database:
                     args_sanitized = excluded.args_sanitized,
                     sql_query = excluded.sql_query,
                     tainted = excluded.tainted,
+                    input_source = excluded.input_source,
                     expected_decision = excluded.expected_decision,
                     expected_rule_id = excluded.expected_rule_id,
                     created_at = excluded.created_at
@@ -956,6 +977,7 @@ class Database:
                     args_str,
                     sql_query,
                     1 if tainted else 0,
+                    clean_source,
                     expected_decision,
                     expected_rule_id,
                     created_at,

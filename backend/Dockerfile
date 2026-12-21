@@ -8,9 +8,9 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 airlock \
     && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin airlock \
-    && mkdir -p /app /data /models/ner \
-    && chown root:root /app /models/ner \
-    && chmod 755 /app /models/ner \
+    && mkdir -p /app /data /models/ner /models/injection \
+    && chown root:root /app /models/ner /models/injection \
+    && chmod 755 /app /models/ner /models/injection \
     && chown airlock:airlock /data \
     && chmod 1777 /data
 
@@ -25,12 +25,15 @@ ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONDONTWRITEBYTECODE="1" \
     SQLITE_PATH="/data/airlock.db" \
     ENABLE_ONNX_NER="true" \
-    ONNX_MODEL_DIR="/models/ner"
+    ONNX_MODEL_DIR="/models/ner" \
+    ENABLE_ONNX_INJECTION="true" \
+    INJECTION_MODEL_DIR="/models/injection"
 
-COPY scripts/download_ner_model.py ./scripts/download_ner_model.py
+COPY scripts/download_ner_model.py scripts/download_injection_model.py ./scripts/
 RUN python scripts/download_ner_model.py --out /models/ner \
-    && chown -R root:root /models/ner \
-    && chmod -R a+rX /models/ner
+    && python scripts/download_injection_model.py --out /models/injection \
+    && chown -R root:root /models/ner /models/injection \
+    && chmod -R a+rX /models/ner /models/injection
 
 COPY main.py ./main.py
 COPY core ./core

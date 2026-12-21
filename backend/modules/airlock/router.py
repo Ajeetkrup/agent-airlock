@@ -25,17 +25,39 @@ from starlette.routing import Route
 
 from core.bulkheads import BulkheadRuntime
 from core.db import Database, DuplicateIdempotencyKeyError, WriteAlreadyDecidedError
-from core.envelope import AuditDecision, ExecutionMode, PiiSpan, VerifyChainResult
+from core.envelope import (
+    AuditDecision,
+    ConfidenceMode,
+    ExecutionMode,
+    InputSource,
+    LlmProposal,
+    PiiSpan,
+    TaintAssessment,
+    TaintOrigin,
+    VerifyChainResult,
+)
 from core.llm_router import LlmProviderError, LlmRouter, LlmRouterError, LlmTimeoutError
-from core.middleware import TRACEPARENT_ID, generate_traceparent
+from core.middleware import (
+    BYOK_LLM_KEY,
+    BYOK_LLM_MODEL,
+    BYOK_LLM_PROVIDER,
+    TRACEPARENT_ID,
+    generate_traceparent,
+)
 from core.packs import load_all_packs
 from core.pii_vault import PiiVaultProtocol, VaultExpiredError, VaultSessionError
+from modules.airlock.injection_detector import (
+    ContentInjectionResult,
+    HybridContentInjectionDetector,
+    OnnxInjectionEngine,
+)
 from modules.airlock.pdf_ingress import (
     PdfIngressError,
     clear_pdf_cache,
     evict_cached_pdfs_for_session,
     process_pdf_ingress,
     render_cached_pdf_page,
+    update_cached_pdf_taint,
 )
 from modules.airlock.pii_detector import (
     DetectedEntity,
@@ -52,6 +74,7 @@ from modules.airlock.policy_replay import (
 from modules.airlock.taint_gate import (
     MONETARY_ARG_KEYS,
     PolicyValidationError,
+    build_taint_assessment,
     evaluate_egress,
     execute_locked_duckdb_sql,
     is_sql_read_tool,
@@ -109,6 +132,7 @@ class IngressJsonRequest(BaseModel):
     render_only: bool = False
     page_index: int = Field(default=0, ge=0)
     tainted: bool | None = None
+    input_source: InputSource | None = None
     session_id: str | None = None
 
 
@@ -126,6 +150,7 @@ class IngressResponse(BaseModel):
     pack_id: str
     tainted: bool
     session_tainted: bool = False
+    taint: TaintAssessment = Field(default_factory=TaintAssessment)
     escaped_literal_tokens: int
     masked_text: str
     spans: list[PiiSpan]
@@ -134,10 +159,33 @@ class IngressResponse(BaseModel):
     pdf_cache_id: str | None = None
 
 
+class BrowserProposal(BaseModel, extra="forbid"):
+    """Untrusted client selection. A browser cannot submit a decision or override arguments."""
+
+    model: Literal[
+        "LFM3-1.7B-Q8_0",
+        "qwen2.5-0.5b-instruct-q8_0",
+        "LFM2.5-350M-Q8_0",
+    ]
+    tool_name: str = Field(min_length=1, max_length=128)
+
+
+class MaskedModelInput(BaseModel):
+    pack_id: str
+    masked_input: str
+    tainted: bool
+    taint: TaintAssessment = Field(default_factory=TaintAssessment)
+    tool_name: str
+    args_masked: dict[str, Any]
+    sql_query: str | None
+
+
 class SimulateRequest(BaseModel):
+    local_proposal: BrowserProposal | None = None
     pack_id: str = "fintech"
     text: str = ""
     tainted: bool = False
+    input_source: InputSource = InputSource.USER_PROMPT
     tool_name: str | None = None
     args: dict[str, Any] = Field(default_factory=dict)
     sql_query: str | None = None
@@ -201,6 +249,7 @@ class EgressResultOut(BaseModel):
     reason: str
     taint_triggered: bool
     tainted_source: bool
+    taint: TaintAssessment = Field(default_factory=TaintAssessment)
     evidence_spans: list[str]
     sql_result: SqlResultOut | None = None
     write_queue_item: WriteQueueItemOut | None = None
@@ -212,6 +261,7 @@ class SimulateResponse(BaseModel):
     session_id: str
     pack_id: str
     session_tainted: bool = False
+    taint: TaintAssessment = Field(default_factory=TaintAssessment)
     execution_mode: str
     confidence_mode: str
     ingress: IngressResponse
@@ -250,6 +300,9 @@ class ReplayTraceResultOut(BaseModel):
     title: str
     tool_name: str
     tainted: bool
+    input_source: str = "user_prompt"
+    baseline_taint_origins: list[str] = Field(default_factory=list)
+    candidate_taint_origins: list[str] = Field(default_factory=list)
     amount: str | None = None
     sql_query: str | None = None
     baseline_decision: str
@@ -306,6 +359,15 @@ def _is_onnx_enabled() -> bool:
     }
 
 
+def _is_onnx_injection_enabled() -> bool:
+    return os.getenv("ENABLE_ONNX_INJECTION", "true").strip().lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
+
+
 def _require_onnx_ready(app: FastAPI) -> None:
     """Fail closed with HTTP 503 when ENABLE_ONNX_NER=true but ONNX model is not loaded (H5)."""
     if _is_onnx_enabled() and getattr(app.state, "onnx_ner_status", "not_loaded") != "loaded":
@@ -321,6 +383,24 @@ def _require_onnx_ready(app: FastAPI) -> None:
         )
 
 
+def _require_injection_ready(app: FastAPI) -> None:
+    """Fail closed with HTTP 503 when ENABLE_ONNX_INJECTION=true but injection model is not loaded."""
+    if (
+        _is_onnx_injection_enabled()
+        and getattr(app.state, "onnx_injection_status", "not_loaded") != "loaded"
+    ):
+        msg = "ONNX prompt-injection engine is enabled but unavailable; failing closed."
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "ONNX_INJECTION_UNAVAILABLE",
+                "error_code": "ONNX_INJECTION_UNAVAILABLE",
+                "message": msg,
+                "detail": msg,
+            },
+        )
+
+
 class _McpAsgiProxy:
     """Raw ASGI route proxy dispatching /mcp/{pack_id} and subpaths with ZERO 307 redirects."""
 
@@ -330,32 +410,48 @@ class _McpAsgiProxy:
         self.sub_app = sub_app
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        if (
-            scope.get("type") == "http"
-            and _is_onnx_enabled()
-            and getattr(self.app.state, "onnx_ner_status", "not_loaded") != "loaded"
-        ):
-            payload = json.dumps(
-                {
-                    "code": "ONNX_NER_UNAVAILABLE",
-                    "error_code": "ONNX_NER_UNAVAILABLE",
-                    "message": "ONNX NER engine is enabled but unavailable; failing closed.",
-                    "detail": "ONNX NER engine is enabled but unavailable; failing closed.",
-                },
-                separators=(",", ":"),
-            ).encode("utf-8")
-            await send(
-                {
-                    "type": "http.response.start",
-                    "status": 503,
-                    "headers": [
-                        (b"content-type", b"application/json"),
-                        (b"content-length", str(len(payload)).encode("ascii")),
-                    ],
-                }
-            )
-            await send({"type": "http.response.body", "body": payload, "more_body": False})
-            return
+        if scope.get("type") == "http":
+            unavailable_payload: bytes | None = None
+            if (
+                _is_onnx_enabled()
+                and getattr(self.app.state, "onnx_ner_status", "not_loaded") != "loaded"
+            ):
+                unavailable_payload = json.dumps(
+                    {
+                        "code": "ONNX_NER_UNAVAILABLE",
+                        "error_code": "ONNX_NER_UNAVAILABLE",
+                        "message": "ONNX NER engine is enabled but unavailable; failing closed.",
+                        "detail": "ONNX NER engine is enabled but unavailable; failing closed.",
+                    },
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            elif (
+                _is_onnx_injection_enabled()
+                and getattr(self.app.state, "onnx_injection_status", "not_loaded") != "loaded"
+            ):
+                unavailable_payload = json.dumps(
+                    {
+                        "code": "ONNX_INJECTION_UNAVAILABLE",
+                        "error_code": "ONNX_INJECTION_UNAVAILABLE",
+                        "message": "ONNX prompt-injection engine is enabled but unavailable; failing closed.",
+                        "detail": "ONNX prompt-injection engine is enabled but unavailable; failing closed.",
+                    },
+                    separators=(",", ":"),
+                ).encode("utf-8")
+
+            if unavailable_payload is not None:
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": 503,
+                        "headers": [
+                            (b"content-type", b"application/json"),
+                            (b"content-length", str(len(unavailable_payload)).encode("ascii")),
+                        ],
+                    }
+                )
+                await send({"type": "http.response.body", "body": unavailable_payload, "more_body": False})
+                return
 
         rest = (scope.get("path_params") or {}).get("rest", "")
         rewritten_path = "/" + str(rest).lstrip("/")
@@ -780,6 +876,142 @@ def _mask_text_args_and_sql(
     return mask_res, aligned_text_entities, masked_args, masked_sql, sql_entities, total_escaped
 
 
+def _mask_and_analyze_request(
+    text: str,
+    args: dict[str, Any],
+    sql_query: str | None,
+    detector: HybridPiiDetector,
+    content_detector: HybridContentInjectionDetector,
+    vault: PiiVaultProtocol,
+    session_id: str,
+    suppressed_types: set[str],
+    allow_top_level_sql: bool,
+    pack_tools: list[dict[str, Any]] | None,
+    content_threshold: float,
+    analysis_text: str | None = None,
+) -> tuple[
+    Any,
+    list[DetectedEntity],
+    dict[str, Any],
+    str | None,
+    list[DetectedEntity],
+    int,
+    ContentInjectionResult,
+]:
+    """Run PII masking and content-injection analysis in a single CPU pool handoff."""
+    (
+        mask_res,
+        aligned_text_entities,
+        masked_args,
+        masked_sql,
+        sql_entities,
+        total_escaped,
+    ) = _mask_text_args_and_sql(
+        text,
+        args,
+        sql_query,
+        detector,
+        vault,
+        session_id,
+        suppressed_types,
+        allow_top_level_sql,
+    )
+    target_text = analysis_text if analysis_text is not None else text
+    content_res = content_detector.analyze(
+        target_text,
+        pack_tools=pack_tools,
+        sql_query=sql_query,
+        threshold=content_threshold,
+    )
+    return (
+        mask_res,
+        aligned_text_entities,
+        masked_args,
+        masked_sql,
+        sql_entities,
+        total_escaped,
+        content_res,
+    )
+
+
+def _mask_and_analyze_ingress_text(
+    raw_text: str,
+    detector: HybridPiiDetector,
+    content_detector: HybridContentInjectionDetector,
+    vault: PiiVaultProtocol,
+    session_id: str,
+    suppressed_types: set[str],
+    pack_tools: list[dict[str, Any]] | None,
+    content_threshold: float,
+) -> tuple[Any, list[DetectedEntity], ContentInjectionResult]:
+    mask_res = detector.mask_text(
+        raw_text,
+        vault=vault,
+        session_id=session_id,
+        suppressed_types=suppressed_types,
+    )
+    aligned_entities = align_escaped_entities_to_raw(raw_text, mask_res.entities)
+    content_res = content_detector.analyze(
+        raw_text,
+        pack_tools=pack_tools,
+        threshold=content_threshold,
+    )
+    return mask_res, aligned_entities, content_res
+
+
+def _serialize_own_taint_reasons(taint: TaintAssessment) -> list[dict[str, Any]]:
+    return [
+        {
+            "origin": r.origin.value,
+            "code": r.code,
+            "label": r.label,
+            "detail": r.detail,
+            "detector": r.detector,
+            "score": r.score,
+            "input_source": taint.input_source.value,
+        }
+        for r in taint.reasons
+        if r.origin != TaintOrigin.SESSION_INHERITED
+    ]
+
+
+def _extract_mcp_analysis_text(untrusted_context: str, raw_args: dict[str, Any]) -> str:
+    parts: list[str] = []
+    if untrusted_context and untrusted_context.strip():
+        parts.append(untrusted_context.strip())
+
+    def _walk(val: Any, key: str | None = None) -> None:
+        if isinstance(val, str):
+            if (key or "").strip().lower() == "sql_query":
+                return
+            stripped = val.strip()
+            if len(stripped) >= 12 and (" " in stripped or "/" in stripped or ";" in stripped):
+                parts.append(stripped)
+        elif isinstance(val, dict):
+            for k, v in val.items():
+                _walk(v, str(k))
+        elif isinstance(val, list):
+            for item in val:
+                _walk(item, key)
+
+    _walk(raw_args)
+    return "\n".join(parts)
+
+
+def _run_replay_with_detector(
+    pack: dict[str, Any],
+    traces: list[dict[str, Any]],
+    candidate_yaml: str,
+    content_detector: HybridContentInjectionDetector | None,
+) -> dict[str, Any]:
+    return run_policy_replay(
+        pack,
+        traces,
+        candidate_yaml,
+        content_detector=content_detector,
+    )
+
+
 def _detokenize_nested_value(
     value: Any,
     *,
@@ -933,16 +1165,34 @@ async def _run_simulation_pipeline(
     req: SimulateRequest,
     session_id: str,
     emit_stage: Callable[[str, str, dict[str, Any]], Any] | None = None,
+    prepare_local_input: bool = False,
 ) -> dict[str, Any]:
     _require_onnx_ready(app)
+    _require_injection_ready(app)
 
     db: Database = app.state.db
     bulkheads: BulkheadRuntime = app.state.bulkheads
     vault: PiiVaultProtocol = app.state.pii_vault
     llm_router: LlmRouter = app.state.llm_router
     detector: HybridPiiDetector = app.state.pii_detector
+    content_detector: HybridContentInjectionDetector = (
+        getattr(app.state, "content_detector", None)
+        or HybridContentInjectionDetector(onnx_engine=None)
+    )
 
     pack = _get_pack_or_404(app, req.pack_id)
+    local = req.local_proposal
+    if prepare_local_input or local:
+        if req.simulate_429 or any(
+            var.get() for var in (BYOK_LLM_KEY, BYOK_LLM_PROVIDER, BYOK_LLM_MODEL)
+        ):
+            raise HTTPException(400, "Local AI cannot be combined with provider settings.")
+        if (prepare_local_input and local) or req.policy_yaml:
+            raise HTTPException(400, "Use the active rules and submit a proposal only after preparation.")
+        for name in (req.tool_name, local.tool_name if local else None):
+            if name and _resolve_tool_kind(pack, name) == "unknown":
+                raise HTTPException(422, "Choose an action available in this scenario.")
+
     raw_policy_yaml = req.policy_yaml if req.policy_yaml else str(pack["default_policy_yaml"])
     try:
         policy = parse_policy_yaml(raw_policy_yaml)
@@ -955,11 +1205,12 @@ async def _run_simulation_pipeline(
     traceparent = _current_traceparent()
     suppressed_types = {t.upper() for t in policy.suppressed_pii_types}
 
-    # Session-level sticky taint propagation (M1c, R2-H2).
-    if req.tainted:
-        vault.mark_session_tainted(session_id)
-    session_tainted = vault.is_session_tainted(session_id)
-    effective_tainted = bool(req.tainted) or session_tainted
+    session_was_tainted = vault.is_session_tainted(session_id)
+    session_taint_history = (
+        vault.get_session_taint_history(session_id)
+        if hasattr(vault, "get_session_taint_history")
+        else []
+    )
 
     requested_tool = req.tool_name
     if not requested_tool:
@@ -968,9 +1219,9 @@ async def _run_simulation_pipeline(
 
     allow_top_sql = is_sql_read_tool(pack, requested_tool)
 
-    # Stage 1: Airlock Ingress (CPU Thread Pool: escape literal tokens + ONNX NER + Regex/Checksum).
+    # Stage 1: Airlock Ingress (CPU Thread Pool: PII masking + local prompt-injection analysis).
     if emit_stage:
-        await emit_stage("ingress", "running", {"message": "Escaping literal tokens and masking PII/PHI..."})
+        await emit_stage("ingress", "running", {"message": "Masking PII/PHI and scanning for hidden instructions..."})
 
     (
         mask_res,
@@ -979,17 +1230,46 @@ async def _run_simulation_pipeline(
         masked_sql,
         sql_entities,
         total_escaped,
+        content_result,
     ) = await bulkheads.run_in_cpu_pool(
-        _mask_text_args_and_sql,
+        _mask_and_analyze_request,
         req.text,
         dict(req.args),
         req.sql_query,
         detector,
+        content_detector,
         vault,
         session_id,
         suppressed_types,
         allow_top_sql,
+        pack.get("mcp_tools") or [],
+        policy.content_taint_threshold,
     )
+
+    taint_assessment = build_taint_assessment(
+        policy=policy,
+        explicit_tainted=bool(req.tainted),
+        input_source=req.input_source,
+        content_result=content_result,
+        session_was_tainted=session_was_tainted,
+        session_taint_history=session_taint_history,
+        current_request_key=req.idempotency_key,
+    )
+    if (
+        taint_assessment.manual_flag
+        or taint_assessment.source_tainted
+        or taint_assessment.content_tainted
+    ):
+        vault.mark_session_tainted(
+            session_id,
+            reasons=_serialize_own_taint_reasons(taint_assessment),
+            request_key=req.idempotency_key,
+        )
+
+    session_tainted = vault.is_session_tainted(session_id)
+    effective_tainted = taint_assessment.effective_tainted
+    taint_dict = taint_assessment.model_dump()
+
     spans_serialized = _serialize_entities(aligned_text_entities, source="text") + _serialize_entities(
         sql_entities, source="sql_query"
     )
@@ -1002,6 +1282,8 @@ async def _run_simulation_pipeline(
                 "span_count": len(spans_serialized),
                 "escaped_literal_tokens": total_escaped,
                 "detectors_active": mask_res.detectors_active,
+                "effective_tainted": effective_tainted,
+                "taint_origins": list(dict.fromkeys(r.origin.value for r in taint_assessment.reasons)),
             },
         )
 
@@ -1019,19 +1301,35 @@ async def _run_simulation_pipeline(
         "sql_query": effective_sql,
     }
 
+    # Only the masked request goes back for on-device inference. Re-run all
+    # checks on submission: the client may change its input between calls.
+    if prepare_local_input:
+        return {**outbound_wire_payload, "taint": taint_dict}
+
     if emit_stage:
         await emit_stage("llm_proposal", "running", {"message": "Evaluating action proposal via LLM Router..."})
 
     try:
-        proposal = await llm_router.propose_action(
-            pack_id=req.pack_id,
-            masked_text=mask_res.masked_text,
-            requested_tool=requested_tool,
-            requested_args=masked_args,
-            available_tools=pack.get("mcp_tools") or [],
-            simulate_429=req.simulate_429,
-            tainted=effective_tainted,
-        )
+        if local:
+            proposal = LlmProposal(
+                tool_name=local.tool_name,
+                args=masked_args,
+                execution_mode=ExecutionMode.LOCAL_AI,
+                confidence_mode=ConfidenceMode.CLIENT_REPORTED,
+                provider="browser",
+                model=local.model,
+                rationale="Browser-reported action. The gateway checks the submitted values.",
+            )
+        else:
+            proposal = await llm_router.propose_action(
+                pack_id=req.pack_id,
+                masked_text=mask_res.masked_text,
+                requested_tool=requested_tool,
+                requested_args=masked_args,
+                available_tools=pack.get("mcp_tools") or [],
+                simulate_429=req.simulate_429,
+                tainted=effective_tainted,
+            )
     except LlmProviderError as exc:
         raise HTTPException(
             status_code=400,
@@ -1105,6 +1403,7 @@ async def _run_simulation_pipeline(
         tainted=effective_tainted,
         input_text=mask_res.masked_text,
         sql_query=final_sql,
+        taint_assessment=taint_assessment,
     )
 
     sql_result: dict[str, Any] | None = None
@@ -1133,8 +1432,15 @@ async def _run_simulation_pipeline(
         diff_preview = json.dumps(
             {
                 "tool_name": proposal.tool_name,
+                **({"browser_model": local.model} if local else {}),
                 "args_sanitized": final_args,
                 "tainted_source": egress_eval.tainted_source,
+                "input_source": taint_assessment.input_source.value,
+                "taint_origins": list(dict.fromkeys(r.origin.value for r in taint_assessment.reasons)),
+                "taint_reasons": [
+                    {"origin": r.origin.value, "code": r.code, "label": r.label, "detail": r.detail}
+                    for r in taint_assessment.reasons
+                ],
                 "rule_id": egress_eval.rule_id,
             },
             sort_keys=True,
@@ -1170,7 +1476,12 @@ async def _run_simulation_pipeline(
             "sql_query": final_sql,
             "tainted": effective_tainted,
             "taint_triggered": egress_eval.taint_triggered,
+            "input_source": taint_assessment.input_source.value,
+            "taint_origins": list(dict.fromkeys(r.origin.value for r in taint_assessment.reasons)),
+            "content_score": taint_assessment.content_score,
+            "taint": taint_dict,
             "execution_mode": proposal.execution_mode.value,
+            **({"browser_model": local.model} if local else {}),
             "escaped_literal_tokens": total_escaped,
             "pii_span_count": len(spans_serialized),
         }
@@ -1205,6 +1516,7 @@ async def _run_simulation_pipeline(
         "args_sanitized": final_args,
         "sql_query": final_sql,
         "tainted": effective_tainted,
+        "input_source": taint_assessment.input_source.value,
         "decision": egress_eval.decision.value,
         "rule_id": egress_eval.rule_id,
     }
@@ -1221,6 +1533,7 @@ async def _run_simulation_pipeline(
         "session_id": session_id,
         "pack_id": req.pack_id,
         "session_tainted": session_tainted,
+        "taint": taint_dict,
         "execution_mode": proposal.execution_mode.value,
         "confidence_mode": proposal.confidence_mode.value,
         "ingress": {
@@ -1228,6 +1541,7 @@ async def _run_simulation_pipeline(
             "pack_id": req.pack_id,
             "tainted": effective_tainted,
             "session_tainted": session_tainted,
+            "taint": taint_dict,
             "escaped_literal_tokens": total_escaped,
             "masked_text": mask_res.masked_text,
             "spans": spans_serialized,
@@ -1249,6 +1563,7 @@ async def _run_simulation_pipeline(
             "reason": egress_eval.reason,
             "taint_triggered": egress_eval.taint_triggered,
             "tainted_source": egress_eval.tainted_source,
+            "taint": taint_dict,
             "evidence_spans": egress_eval.evidence_spans,
             "sql_result": sql_result,
             "write_queue_item": write_queue_item,
@@ -1292,11 +1607,16 @@ def _build_pack_mcp_server(app: FastAPI, pack_id: str, pack: dict[str, Any]) -> 
         ) -> Callable[..., Any]:
             async def _tool_handler(**kwargs: Any) -> dict[str, Any]:
                 _require_onnx_ready(app)
+                _require_injection_ready(app)
 
                 db: Database = app.state.db
                 bulkheads: BulkheadRuntime = app.state.bulkheads
                 vault: PiiVaultProtocol = app.state.pii_vault
                 detector: HybridPiiDetector = app.state.pii_detector
+                content_detector: HybridContentInjectionDetector = (
+                    getattr(app.state, "content_detector", None)
+                    or HybridContentInjectionDetector(onnx_engine=None)
+                )
                 live_pack = _get_pack_or_404(app, _pack_id)
                 policy = parse_policy_yaml(str(live_pack["default_policy_yaml"]))
                 suppressed_types = {t.upper() for t in policy.suppressed_pii_types}
@@ -1309,12 +1629,32 @@ def _build_pack_mcp_server(app: FastAPI, pack_id: str, pack: dict[str, Any]) -> 
                     vault_session_id = vault.mint_session()
 
                 untrusted_context = str(kwargs.pop("untrusted_context", "") or "")
-                raw_tainted = bool(kwargs.pop("tainted", False)) or bool(untrusted_context.strip())
-                if raw_tainted:
-                    vault.mark_session_tainted(vault_session_id)
-                tainted = raw_tainted or vault.is_session_tainted(vault_session_id)
+                explicit_tainted = bool(kwargs.pop("tainted", False))
+                raw_input_source = str(kwargs.pop("input_source", "") or "").strip().lower()
+                if raw_input_source:
+                    try:
+                        resolved_source = InputSource(raw_input_source)
+                    except ValueError:
+                        resolved_source = (
+                            InputSource.MCP_UNTRUSTED_CONTEXT
+                            if untrusted_context.strip()
+                            else InputSource.USER_PROMPT
+                        )
+                else:
+                    resolved_source = (
+                        InputSource.MCP_UNTRUSTED_CONTEXT
+                        if untrusted_context.strip()
+                        else InputSource.USER_PROMPT
+                    )
 
                 idem_key = str(kwargs.pop("idempotency_key", "") or "").strip()
+
+                session_was_tainted = vault.is_session_tainted(vault_session_id)
+                session_taint_history = (
+                    vault.get_session_taint_history(vault_session_id)
+                    if hasattr(vault, "get_session_taint_history")
+                    else []
+                )
 
                 raw_args = {k: v for k, v in kwargs.items() if v is not None}
                 allow_top_sql = is_sql_read_tool(live_pack, _tool_name)
@@ -1323,6 +1663,7 @@ def _build_pack_mcp_server(app: FastAPI, pack_id: str, pack: dict[str, Any]) -> 
                     if isinstance(raw_args.get("sql_query"), str)
                     else None
                 )
+                analysis_text = _extract_mcp_analysis_text(untrusted_context, raw_args)
                 (
                     mask_res,
                     _aligned_text_ents,
@@ -1330,17 +1671,44 @@ def _build_pack_mcp_server(app: FastAPI, pack_id: str, pack: dict[str, Any]) -> 
                     masked_sql,
                     _sql_ents,
                     _esc,
+                    content_result,
                 ) = await bulkheads.run_in_cpu_pool(
-                    _mask_text_args_and_sql,
+                    _mask_and_analyze_request,
                     untrusted_context,
                     raw_args,
                     raw_sql,
                     detector,
+                    content_detector,
                     vault,
                     vault_session_id,
                     suppressed_types,
                     allow_top_sql,
+                    live_pack.get("mcp_tools") or [],
+                    policy.content_taint_threshold,
+                    analysis_text,
                 )
+
+                taint_assessment = build_taint_assessment(
+                    policy=policy,
+                    explicit_tainted=explicit_tainted,
+                    input_source=resolved_source,
+                    content_result=content_result,
+                    session_was_tainted=session_was_tainted,
+                    session_taint_history=session_taint_history,
+                    current_request_key=idem_key or None,
+                )
+                if (
+                    taint_assessment.manual_flag
+                    or taint_assessment.source_tainted
+                    or taint_assessment.content_tainted
+                ):
+                    vault.mark_session_tainted(
+                        vault_session_id,
+                        reasons=_serialize_own_taint_reasons(taint_assessment),
+                        request_key=idem_key or None,
+                    )
+                tainted = taint_assessment.effective_tainted
+                taint_dict = taint_assessment.model_dump()
 
                 sql_query = masked_sql
                 if sql_query is None and isinstance(masked_args.get("sql_query"), str):
@@ -1354,6 +1722,7 @@ def _build_pack_mcp_server(app: FastAPI, pack_id: str, pack: dict[str, Any]) -> 
                     tainted=tainted,
                     input_text=mask_res.masked_text,
                     sql_query=sql_query,
+                    taint_assessment=taint_assessment,
                 )
 
                 traceparent = _current_traceparent()
@@ -1370,6 +1739,7 @@ def _build_pack_mcp_server(app: FastAPI, pack_id: str, pack: dict[str, Any]) -> 
                             "args_sanitized": masked_args,
                             "sql_query": sql_query,
                             "tainted": tainted,
+                            "input_source": taint_assessment.input_source.value,
                             "decision": decision_str,
                             "rule_id": rule_id_str,
                         }
@@ -1388,6 +1758,8 @@ def _build_pack_mcp_server(app: FastAPI, pack_id: str, pack: dict[str, Any]) -> 
                             "args_sanitized": masked_args,
                             "sql_query": sql_query,
                             "tainted": tainted,
+                            "input_source": taint_assessment.input_source.value,
+                            "taint": taint_dict,
                             "evidence_spans": egress_eval.evidence_spans,
                         },
                     )
@@ -1397,6 +1769,7 @@ def _build_pack_mcp_server(app: FastAPI, pack_id: str, pack: dict[str, Any]) -> 
                         "rule_id": egress_eval.rule_id,
                         "reason": egress_eval.reason,
                         "taint_triggered": egress_eval.taint_triggered,
+                        "taint": taint_dict,
                         "evidence_spans": egress_eval.evidence_spans,
                         "traceparent": traceparent,
                         "audit_event": audit_event,
@@ -1409,6 +1782,14 @@ def _build_pack_mcp_server(app: FastAPI, pack_id: str, pack: dict[str, Any]) -> 
                             "tool_name": _tool_name,
                             "args_sanitized": masked_args,
                             "tainted_source": egress_eval.tainted_source,
+                            "input_source": taint_assessment.input_source.value,
+                            "taint_origins": list(
+                                dict.fromkeys(r.origin.value for r in taint_assessment.reasons)
+                            ),
+                            "taint_reasons": [
+                                {"origin": r.origin.value, "code": r.code, "label": r.label, "detail": r.detail}
+                                for r in taint_assessment.reasons
+                            ],
                             "rule_id": egress_eval.rule_id,
                         },
                         sort_keys=True,
@@ -1441,6 +1822,7 @@ def _build_pack_mcp_server(app: FastAPI, pack_id: str, pack: dict[str, Any]) -> 
                         "rule_id": egress_eval.rule_id,
                         "reason": egress_eval.reason,
                         "tainted_source": egress_eval.tainted_source,
+                        "taint": taint_dict,
                         "write_queue_item": write_item,
                         "traceparent": traceparent,
                         "audit_event": audit_event,
@@ -1467,6 +1849,7 @@ def _build_pack_mcp_server(app: FastAPI, pack_id: str, pack: dict[str, Any]) -> 
                                 "tool_name": _tool_name,
                                 "sql_query": sql_query,
                                 "tainted": tainted,
+                                "taint": taint_dict,
                                 "error": str(exc)[:300],
                             },
                         )
@@ -1476,6 +1859,7 @@ def _build_pack_mcp_server(app: FastAPI, pack_id: str, pack: dict[str, Any]) -> 
                             "rule_id": "TIER0_SQL_EXEC_ERROR",
                             "error_code": "DUCKDB_EXECUTION_ERROR",
                             "reason": f"DuckDB execution error: {exc}",
+                            "taint": taint_dict,
                             "traceparent": traceparent,
                             "audit_event": audit_event,
                         }
@@ -1499,6 +1883,8 @@ def _build_pack_mcp_server(app: FastAPI, pack_id: str, pack: dict[str, Any]) -> 
                         "args_sanitized": masked_args,
                         "sql_query": sql_query,
                         "tainted": tainted,
+                        "input_source": taint_assessment.input_source.value,
+                        "taint": taint_dict,
                     },
                 )
                 _enqueue_mcp_shadow(AuditDecision.ALLOW.value, egress_eval.rule_id)
@@ -1508,6 +1894,7 @@ def _build_pack_mcp_server(app: FastAPI, pack_id: str, pack: dict[str, Any]) -> 
                     "pack_id": _pack_id,
                     "tool_name": _tool_name,
                     "vault_session_bound": bool(mcp_sid),
+                    "taint": taint_dict,
                     "data": result_data,
                     "traceparent": traceparent,
                     "audit_event": audit_event,
@@ -1544,6 +1931,7 @@ def _build_pack_mcp_server(app: FastAPI, pack_id: str, pack: dict[str, Any]) -> 
             for extra_name, extra_type, extra_default in (
                 ("untrusted_context", str, ""),
                 ("tainted", bool, False),
+                ("input_source", str, ""),
                 ("idempotency_key", str, ""),
             ):
                 if extra_name not in _props:
@@ -1636,7 +2024,11 @@ def _build_airlock_rest_router() -> APIRouter:
                                 "file": {"type": "string", "format": "binary"},
                                 "pack_id": {"type": "string", "default": "fintech"},
                                 "page_index": {"type": "integer", "default": 0, "minimum": 0},
-                                "tainted": {"type": "boolean", "default": True},
+                                "tainted": {"type": "boolean", "default": False},
+                                "input_source": {
+                                    "type": "string",
+                                    "enum": [src.value for src in InputSource],
+                                },
                                 "session_id": {"type": "string"},
                                 "pdf_preset": {"type": "string"},
                                 "text": {"type": "string"},
@@ -1654,11 +2046,16 @@ def _build_airlock_rest_router() -> APIRouter:
         _ = x_airlock_session
         app = request.app
         _require_onnx_ready(app)
+        _require_injection_ready(app)
 
         db: Database = app.state.db
         bulkheads: BulkheadRuntime = app.state.bulkheads
         vault: PiiVaultProtocol = app.state.pii_vault
         detector: HybridPiiDetector = app.state.pii_detector
+        content_detector: HybridContentInjectionDetector = (
+            getattr(app.state, "content_detector", None)
+            or HybridContentInjectionDetector(onnx_engine=None)
+        )
 
         content_type = (request.headers.get("content-type") or "").lower()
         pack_id = "fintech"
@@ -1669,6 +2066,7 @@ def _build_airlock_rest_router() -> APIRouter:
         pdf_bytes: bytes | None = None
         page_index = 0
         tainted_explicit: bool | None = None
+        input_source_explicit: InputSource | None = None
         body_session_id: str | None = None
 
         if "multipart/form-data" in content_type:
@@ -1688,7 +2086,7 @@ def _build_airlock_rest_router() -> APIRouter:
 
                 tainted_raw = form.get("tainted")
                 if tainted_raw is None:
-                    tainted_explicit = True
+                    tainted_explicit = None
                 else:
                     tainted_explicit = str(tainted_raw).strip().lower() in {
                         "1",
@@ -1696,6 +2094,16 @@ def _build_airlock_rest_router() -> APIRouter:
                         "yes",
                         "on",
                     }
+
+                input_source_raw = form.get("input_source")
+                if input_source_raw is not None and str(input_source_raw).strip():
+                    try:
+                        input_source_explicit = InputSource(str(input_source_raw).strip().lower())
+                    except ValueError as exc:
+                        raise HTTPException(
+                            status_code=422,
+                            detail=f"Unsupported input_source: {str(input_source_raw)!r}",
+                        ) from exc
 
                 upload = form.get("file")
                 if upload is not None and hasattr(upload, "read"):
@@ -1729,6 +2137,7 @@ def _build_airlock_rest_router() -> APIRouter:
             render_only = parsed_req.render_only
             page_index = parsed_req.page_index
             tainted_explicit = parsed_req.tainted
+            input_source_explicit = parsed_req.input_source
             body_session_id = parsed_req.session_id
 
         pack = _get_pack_or_404(app, pack_id)
@@ -1760,12 +2169,17 @@ def _build_airlock_rest_router() -> APIRouter:
                     headers={"X-Airlock-Session": session_id},
                 )
             if cached is not None:
+                cached_taint = cached.get("taint") or TaintAssessment(
+                    effective_tainted=bool(cached["tainted"]),
+                    input_source=InputSource.EXTERNAL_PDF,
+                ).model_dump()
                 return JSONResponse(
                     content={
                         "session_id": session_id,
                         "pack_id": pack_id,
                         "tainted": bool(cached["tainted"]),
                         "session_tainted": vault.is_session_tainted(session_id),
+                        "taint": cached_taint,
                         "escaped_literal_tokens": cached["escaped_literal_tokens"],
                         "masked_text": cached["masked_text"],
                         "spans": cached["spans"],
@@ -1787,11 +2201,41 @@ def _build_airlock_rest_router() -> APIRouter:
                     headers={"X-Airlock-Session": session_id},
                 )
 
-        tainted = tainted_explicit if tainted_explicit is not None else bool(pdf_preset or pdf_bytes)
-        if tainted:
-            vault.mark_session_tainted(session_id)
+        is_pdf_ingress = pdf_bytes is not None or bool(pdf_preset)
+        resolved_source = (
+            input_source_explicit
+            if input_source_explicit is not None
+            else (InputSource.EXTERNAL_PDF if is_pdf_ingress else InputSource.USER_PROMPT)
+        )
+        manual_flag = bool(tainted_explicit)
+        ingress_req_key = f"ingress-{uuid.uuid4().hex[:12]}"
 
-        if pdf_bytes is not None or pdf_preset:
+        session_was_tainted = vault.is_session_tainted(session_id)
+        session_taint_history = (
+            vault.get_session_taint_history(session_id)
+            if hasattr(vault, "get_session_taint_history")
+            else []
+        )
+
+        # Pre-assess manual/source taint so rejected malicious PDFs still lock session taint.
+        pre_taint = build_taint_assessment(
+            policy=policy,
+            explicit_tainted=manual_flag,
+            input_source=resolved_source,
+            content_result=None,
+            session_was_tainted=session_was_tainted,
+            session_taint_history=session_taint_history,
+            current_request_key=ingress_req_key,
+        )
+        if pre_taint.manual_flag or pre_taint.source_tainted:
+            vault.mark_session_tainted(
+                session_id,
+                reasons=_serialize_own_taint_reasons(pre_taint),
+                request_key=ingress_req_key,
+            )
+
+        content_result: ContentInjectionResult | None = None
+        if is_pdf_ingress:
             try:
                 pdf_result = await process_pdf_ingress(
                     pdf_bytes=pdf_bytes,
@@ -1803,7 +2247,10 @@ def _build_airlock_rest_router() -> APIRouter:
                     detector=detector,
                     vault=vault,
                     pack_id=pack_id,
-                    tainted=tainted,
+                    tainted=pre_taint.effective_tainted,
+                    content_detector=content_detector,
+                    pack_tools=pack.get("mcp_tools") or [],
+                    content_threshold=policy.content_taint_threshold,
                 )
             except PdfIngressError as exc:
                 return JSONResponse(
@@ -1823,22 +2270,57 @@ def _build_airlock_rest_router() -> APIRouter:
             detectors_active = pdf_result["detectors_active"]
             pdf_meta = pdf_result["pdf"]
             out_cache_id = pdf_result.get("pdf_cache_id")
+            content_result = pdf_result.get("content_result")
         else:
             raw_text = str(text or "")
-            mask_res = await bulkheads.run_in_cpu_pool(
-                detector.mask_text,
+            mask_res, aligned_entities, content_result = await bulkheads.run_in_cpu_pool(
+                _mask_and_analyze_ingress_text,
                 raw_text,
+                detector,
+                content_detector,
                 vault,
                 session_id,
                 suppressed_types,
+                pack.get("mcp_tools") or [],
+                policy.content_taint_threshold,
             )
-            aligned_entities = align_escaped_entities_to_raw(raw_text, mask_res.entities)
             masked_text = mask_res.masked_text
             escaped_count = mask_res.escaped_literal_tokens
             spans_out = _serialize_entities(aligned_entities, source="text")
             detectors_active = mask_res.detectors_active
             pdf_meta = None
             out_cache_id = None
+
+        taint_assessment = build_taint_assessment(
+            policy=policy,
+            explicit_tainted=manual_flag,
+            input_source=resolved_source,
+            content_result=content_result,
+            session_was_tainted=session_was_tainted,
+            session_taint_history=session_taint_history,
+            current_request_key=ingress_req_key,
+        )
+        if (
+            taint_assessment.manual_flag
+            or taint_assessment.source_tainted
+            or taint_assessment.content_tainted
+        ):
+            vault.mark_session_tainted(
+                session_id,
+                reasons=_serialize_own_taint_reasons(taint_assessment),
+                request_key=ingress_req_key,
+            )
+
+        effective_tainted = taint_assessment.effective_tainted
+        taint_dict = taint_assessment.model_dump()
+        if out_cache_id:
+            update_cached_pdf_taint(
+                session_id,
+                pack_id,
+                out_cache_id,
+                tainted=effective_tainted,
+                taint=taint_dict,
+            )
 
         await db.append_audit_event(
             traceparent=_current_traceparent(),
@@ -1848,7 +2330,10 @@ def _build_airlock_rest_router() -> APIRouter:
             rule_id="INGRESS_PII_MASK",
             actor_id="playground-client",
             payload_sanitized={
-                "tainted": tainted,
+                "tainted": effective_tainted,
+                "input_source": taint_assessment.input_source.value,
+                "taint_origins": list(dict.fromkeys(r.origin.value for r in taint_assessment.reasons)),
+                "taint": taint_dict,
                 "escaped_literal_tokens": escaped_count,
                 "span_count": len(spans_out),
                 "detectors_active": detectors_active,
@@ -1861,8 +2346,9 @@ def _build_airlock_rest_router() -> APIRouter:
             content={
                 "session_id": session_id,
                 "pack_id": pack_id,
-                "tainted": tainted,
+                "tainted": effective_tainted,
                 "session_tainted": vault.is_session_tainted(session_id),
+                "taint": taint_dict,
                 "escaped_literal_tokens": escaped_count,
                 "masked_text": masked_text,
                 "spans": spans_out,
@@ -1871,6 +2357,17 @@ def _build_airlock_rest_router() -> APIRouter:
                 "pdf_cache_id": out_cache_id,
             },
             headers={"X-Airlock-Session": session_id},
+        )
+
+    @router.post("/local-input", response_model=MaskedModelInput)
+    async def local_input(req: SimulateRequest, request: Request) -> JSONResponse:
+        """Mask input for a browser model without making a decision or staging a change."""
+        session_id = _resolve_session(request, request.app.state.pii_vault)
+        result = await _run_simulation_pipeline(
+            app=request.app, req=req, session_id=session_id, prepare_local_input=True,
+        )
+        return JSONResponse(
+            content=result, headers={"X-Airlock-Session": session_id, "Cache-Control": "no-store"}
         )
 
     @router.post("/simulate", response_model=SimulateResponse)
@@ -1884,6 +2381,7 @@ def _build_airlock_rest_router() -> APIRouter:
     ) -> JSONResponse:
         _ = (x_airlock_session, x_llm_key, x_llm_provider, x_llm_model)
         _require_onnx_ready(request.app)
+        _require_injection_ready(request.app)
         vault: PiiVaultProtocol = request.app.state.pii_vault
         session_id = _resolve_session(request, vault)
         result = await _run_simulation_pipeline(
@@ -1917,13 +2415,14 @@ def _build_airlock_rest_router() -> APIRouter:
         _ = (x_airlock_session, x_llm_key, x_llm_provider, x_llm_model)
         app = request.app
         _require_onnx_ready(app)
+        _require_injection_ready(app)
         vault: PiiVaultProtocol = app.state.pii_vault
         db: Database = app.state.db
 
         pack = _get_pack_or_404(app, req.pack_id)
         session_id = _resolve_session(request, vault)
 
-        requested_tool = req.tool_name
+        requested_tool = req.local_proposal.tool_name if req.local_proposal else req.tool_name
         if not requested_tool:
             tools = pack.get("mcp_tools") or []
             requested_tool = str(tools[0]["name"]) if tools else "unknown_tool"
@@ -2217,12 +2716,22 @@ def _build_airlock_rest_router() -> APIRouter:
     async def replay_policy(body: ReplayRequest, request: Request) -> dict[str, Any]:
         app = request.app
         db: Database = app.state.db
+        bulkheads: BulkheadRuntime = app.state.bulkheads
         pack = _get_pack_or_404(app, body.pack_id)
         traces = await db.list_traces(body.pack_id, source_type="CURATED")
         if not traces:
             traces = list(pack.get("curated_traces") or [])
+        content_detector: HybridContentInjectionDetector | None = getattr(
+            app.state, "content_detector", None
+        )
         try:
-            return run_policy_replay(pack, traces, body.policy_yaml)
+            return await bulkheads.run_in_cpu_pool(
+                _run_replay_with_detector,
+                pack,
+                traces,
+                body.policy_yaml,
+                content_detector,
+            )
         except PolicyValidationError as exc:
             raise HTTPException(
                 status_code=422,
@@ -2238,6 +2747,16 @@ def _build_airlock_rest_router() -> APIRouter:
 
 def _resolve_onnx_model_dir() -> Path:
     raw = os.getenv("ONNX_MODEL_DIR", "./models/ner").strip() or "./models/ner"
+    candidate = Path(raw)
+    if candidate.is_absolute() or candidate.exists():
+        return candidate
+    backend_root = Path(__file__).resolve().parents[2]
+    alt = backend_root / raw
+    return alt if alt.exists() else candidate
+
+
+def _resolve_injection_model_dir() -> Path:
+    raw = os.getenv("INJECTION_MODEL_DIR", "./models/injection").strip() or "./models/injection"
     candidate = Path(raw)
     if candidate.is_absolute() or candidate.exists():
         return candidate
@@ -2262,14 +2781,40 @@ def register(app: FastAPI) -> dict[str, Any]:
             try:
                 onnx_engine = OnnxNerEngine(model_dir)
                 application.state.onnx_ner_status = "loaded"
+                application.state.onnx_ner_model = onnx_engine.model_id
             except Exception as exc:
                 logger.error("Failed to load ONNX NER model from %s: %s", model_dir, exc)
                 application.state.onnx_ner_status = "error"
+                application.state.onnx_ner_model = None
         else:
             application.state.onnx_ner_status = "disabled"
+            application.state.onnx_ner_model = None
 
         application.state.onnx_ner_engine = onnx_engine
         application.state.pii_detector = HybridPiiDetector(onnx_engine=onnx_engine)
+
+        injection_enabled = _is_onnx_injection_enabled()
+        injection_engine: OnnxInjectionEngine | None = None
+        if injection_enabled:
+            inj_dir = _resolve_injection_model_dir()
+            try:
+                injection_engine = OnnxInjectionEngine(inj_dir)
+                application.state.onnx_injection_status = "loaded"
+                application.state.onnx_injection_model = injection_engine.model_id
+            except Exception as exc:
+                logger.error(
+                    "Failed to load ONNX prompt-injection model from %s: %s", inj_dir, exc
+                )
+                application.state.onnx_injection_status = "error"
+                application.state.onnx_injection_model = None
+        else:
+            application.state.onnx_injection_status = "disabled"
+            application.state.onnx_injection_model = None
+
+        application.state.onnx_injection_engine = injection_engine
+        application.state.content_detector = HybridContentInjectionDetector(
+            onnx_engine=injection_engine
+        )
 
         # Register vault eviction callback to purge cached raw PDFs immediately on session expiry (R2-M4).
         vault: PiiVaultProtocol | None = getattr(application.state, "pii_vault", None)

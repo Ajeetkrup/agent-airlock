@@ -1,741 +1,307 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
-  Activity,
-  Check,
-  ChevronDown,
-  ChevronUp,
-  ClipboardList,
-  Code2,
-  Copy,
-  Eye,
-  EyeOff,
-  FileSearch,
-  GitCompare,
-  KeyRound,
-  RefreshCw,
-  Shield,
-  Sliders,
-  Terminal,
+  Check, CircleHelp, ClipboardCheck, Cpu, FileSearch, FlaskConical, History,
+  MessagesSquare, RefreshCw, Settings2, ShieldAlert, SlidersHorizontal, Sparkles, X,
 } from "lucide-react";
 import {
-  AirlockApiError,
-  BACKEND_BASE_URL,
-  fetchPackConfig,
-  fetchReadyStatus,
-  mintSession,
-  toAirlockApiError,
+  AirlockApiError, BACKEND_BASE_URL, fetchPackConfig, fetchReadyStatus, mintSession, toAirlockApiError,
 } from "@/lib/api-client";
-import {
-  buildMcpClientConfigSnippet,
-  DEFAULT_PROVIDER_MODELS,
-  isValidPackId,
-  PACK_META,
-  PACK_ORDER,
-} from "@/lib/pack-meta";
-import type {
-  ByokConfig,
-  ExecutionMode,
-  LlmProvider,
-  PackConfig,
-  PackId,
-  ReadyStatus,
-  WorkspaceTab,
-} from "@/lib/types";
-import { ErrorBanner } from "@/components/shared/ErrorBanner";
-import { ExecutionModeBadge } from "@/components/shared/StatusPill";
-import { WireInspector } from "@/components/wire-inspector/WireInspector";
-import { PdfRedactor } from "@/components/pdf-redactor/PdfRedactor";
-import { ApprovalQueue } from "@/components/approval-queue/ApprovalQueue";
-import { PolicyReplay } from "@/components/policy-replay/PolicyReplay";
+import { buildMcpClientConfigSnippet, isValidPackId, PACK_META, PACK_ORDER, taintOriginLabel } from "@/lib/pack-meta";
+import type { ByokConfig, PackConfig, PackId, ReadyStatus, SessionResponse, TaintReason, WorkspaceTab } from "@/lib/types";
+import { Button, CopyButton, Disclosure } from "./shared/Controls";
+import { Brand, ScenarioArt } from "./shared/Illustrations";
+import { ErrorBanner } from "./shared/ErrorBanner";
+import { LocalModelPanel, useLocalModel } from "./LocalModel";
+import type { RunMode } from "@/lib/local-models";
+import { WireInspector } from "./wire-inspector/WireInspector";
+import { PdfRedactor } from "./pdf-redactor/PdfRedactor";
+import { ApprovalQueue } from "./approval-queue/ApprovalQueue";
+import { PolicyReplay } from "./policy-replay/PolicyReplay";
 
-function truncateSession(sessionId: string | null): string {
-  if (!sessionId) return "unminted";
-  if (sessionId.length <= 14) return sessionId;
-  return `${sessionId.slice(0, 8)}…${sessionId.slice(-4)}`;
-}
+const views = {
+  wire: {
+    label: "Test a request", icon: MessagesSquare, title: "Test an AI request",
+    help: "See what personal information AgentAirlock hides and whether it allows the action.",
+  },
+  pdf: {
+    label: "Check a PDF", icon: FileSearch, title: "Hide private details in a PDF",
+    help: "Upload a text PDF or try a sample to see what gets covered. Your original file stays unchanged.",
+  },
+  queue: {
+    label: "Review activity", icon: History, title: "Review requests and decisions",
+    help: "Approve or reject pending changes, see past decisions and check that the history is intact.",
+  },
+  replay: {
+    label: "Test rules", icon: SlidersHorizontal, title: "Test changes to safety rules",
+    help: "Compare decisions on 20 saved examples. Your test won’t change the active rules.",
+  },
+};
 
-function formatDialectLabel(dialect: string | undefined): string {
-  if (!dialect) return "Unknown DB";
-  const norm = dialect.toLowerCase();
-  if (norm.includes("sqlite")) return "SQLite WAL";
-  if (norm.includes("postgres")) return "Postgres";
-  return dialect;
-}
-
-function formatOnnxLabel(status: string | undefined): string {
-  if (!status) return "Unknown";
-  const norm = status.toLowerCase();
-  if (norm === "loaded" || norm === "ready") return "Loaded";
-  if (norm === "disabled") return "Disabled";
-  return status;
-}
+const tabs = Object.keys(views) as WorkspaceTab[];
 
 export function ConsoleShell() {
   const router = useRouter();
-  const searchParams = useSearchParams();
+  const param = useSearchParams().get("pack");
+  const packId: PackId = isValidPackId(param) ? param : "fintech";
+  const [tab, setTab] = useState<WorkspaceTab>("wire");
+  const [dialog, setDialog] = useState<"help" | "settings" | null>(null);
+  const modal = useRef<HTMLDialogElement>(null);
+  const [attempt, setAttempt] = useState(0);
+  const [ready, setReady] = useState<ReadyStatus | null>(null);
+  const [pack, setPack] = useState<PackConfig | null>(null);
+  const [session, setSession] = useState<SessionResponse | null>(null);
+  const [tainted, setTainted] = useState(false);
+  const [sessionTaintReasons, setSessionTaintReasons] = useState<TaintReason[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [rotating, setRotating] = useState(false);
+  const [connectionError, setConnectionError] = useState<AirlockApiError | null>(null);
+  const [sessionError, setSessionError] = useState<AirlockApiError | null>(null);
+  const [history, setHistory] = useState(false);
+  const [refresh, setRefresh] = useState(0);
 
-  const urlPackParam = searchParams.get("pack");
-  const packId: PackId = isValidPackId(urlPackParam) ? urlPackParam : "fintech";
+  // Credentials stay in component state only. The API client receives the active mode only.
+  const [mode, setMode] = useState<RunMode>("local");
+  const local = useLocalModel();
+  const [byok, setByok] = useState<ByokConfig>({ provider: "openai", model: "", apiKey: "", simulate429: false });
+  const [reviewerToken, setReviewerToken] = useState("");
+  const [reviewerId, setReviewerId] = useState("reviewer@airlock.local");
 
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>("wire");
-
-  // Strictly React memory state (NEVER localStorage or sessionStorage!)
-  const [sessionId, setSessionId] = useState<string | null>(null);
-  const [sessionTtl, setSessionTtl] = useState<number | null>(null);
-  const [sessionTainted, setSessionTainted] = useState<boolean>(false);
-  const [isMintingSession, setIsMintingSession] = useState<boolean>(false);
-  const [reviewerToken, setReviewerToken] = useState<string>("");
-  const [reviewerId, setReviewerId] = useState<string>("reviewer@airlock.local");
-  const sessionReqSeqRef = useRef<number>(0);
-
-  const [byok, setByok] = useState<ByokConfig>({
-    provider: "",
-    model: "",
-    apiKey: "",
-    simulate429: false,
-  });
-  const [showByokDrawer, setShowByokDrawer] = useState<boolean>(false);
-  const [showApiKey, setShowApiKey] = useState<boolean>(false);
-  const [showMcpSnippet, setShowMcpSnippet] = useState<boolean>(false);
-  const [copiedEndpoint, setCopiedEndpoint] = useState<boolean>(false);
-  const [copiedSnippet, setCopiedSnippet] = useState<boolean>(false);
-
-  const [readyStatus, setReadyStatus] = useState<ReadyStatus | null>(null);
-  const [readyError, setReadyError] = useState<AirlockApiError | null>(null);
-  const [packConfig, setPackConfig] = useState<PackConfig | null>(null);
-  const [packError, setPackError] = useState<AirlockApiError | null>(null);
-  const [lastExecutionMode, setLastExecutionMode] = useState<ExecutionMode | null>(null);
-  const [auditRefreshSignal, setAuditRefreshSignal] = useState<number>(0);
-
-  const derivedExecutionMode: ExecutionMode = useMemo(() => {
-    if (byok.simulate429) return "tier0_fallback_429";
-    if (lastExecutionMode) return lastExecutionMode;
-    if (byok.provider && byok.apiKey.trim()) return "live_llm";
-    return "deterministic_simulation";
-  }, [byok.simulate429, byok.provider, byok.apiKey, lastExecutionMode]);
-
-  const mcpEndpointUrl = useMemo(() => {
-    const path = packConfig?.mcp_endpoint_path || `/mcp/${packId}`;
-    return `${BACKEND_BASE_URL}${path.startsWith("/") ? path : `/${path}`}`;
-  }, [packConfig, packId]);
-
-  const mcpSnippetJson = useMemo(
-    () => buildMcpClientConfigSnippet(BACKEND_BASE_URL, packId),
-    [packId],
-  );
-
-  const refreshReady = useCallback(async () => {
-    try {
-      const status = await fetchReadyStatus();
-      setReadyStatus(status);
-      setReadyError(null);
-    } catch (err) {
-      setReadyStatus(null);
-      setReadyError(toAirlockApiError(err));
-    }
-  }, []);
-
-  const rotateSession = useCallback(async () => {
-    const reqSeq = ++sessionReqSeqRef.current;
-    setIsMintingSession(true);
-    try {
-      const minted = await mintSession();
-      if (sessionReqSeqRef.current === reqSeq) {
-        setSessionId(minted.session_id);
-        setSessionTtl(minted.ttl_seconds);
-        setSessionTainted(false);
-      }
-    } catch (err) {
-      if (sessionReqSeqRef.current === reqSeq) {
-        setReadyError(toAirlockApiError(err));
-      }
-    } finally {
-      if (sessionReqSeqRef.current === reqSeq) {
-        setIsMintingSession(false);
-      }
-    }
-  }, []);
-
-  // Mint ephemeral vault session & check backend readiness in parallel on mount
-  useEffect(() => {
-    let active = true;
-    const reqSeq = ++sessionReqSeqRef.current;
-
-    const readyTask = fetchReadyStatus()
-      .then((status) => {
-        if (active) {
-          setReadyStatus(status);
-          setReadyError(null);
-        }
-      })
-      .catch((err) => {
-        if (active) {
-          setReadyStatus(null);
-          setReadyError(toAirlockApiError(err));
-        }
-      });
-
-    const sessionTask = mintSession()
-      .then((minted) => {
-        if (active && sessionReqSeqRef.current === reqSeq) {
-          setSessionId(minted.session_id);
-          setSessionTtl(minted.ttl_seconds);
-          setSessionTainted(false);
-        }
-      })
-      .catch((err) => {
-        if (active && sessionReqSeqRef.current === reqSeq) {
-          setReadyError(toAirlockApiError(err));
-        }
-      });
-
-    void Promise.all([readyTask, sessionTask]);
-    return () => {
-      active = false;
-    };
-  }, []);
-
-  // Fetch active pack config whenever ?pack= changes
   useEffect(() => {
     const controller = new AbortController();
-
-    fetchPackConfig(packId, controller.signal)
-      .then((cfg) => {
-        setPackConfig(cfg);
-        setPackError(null);
-      })
-      .catch((err) => {
-        const apiErr = toAirlockApiError(err);
-        if (apiErr.code !== "REQUEST_ABORTED") {
-          setPackConfig(null);
-          setPackError(apiErr);
-        }
+    const {signal} = controller;
+    Promise.all([fetchReadyStatus(signal), fetchPackConfig(packId, signal), mintSession()])
+      .then(([status, config, minted]) => {
+        if (signal.aborted) return;
+        setPack(config);
+        setReady(status);
+        setSession(minted);
+        setTainted(false);
+        setSessionTaintReasons([]);
+        setConnectionError(null);
+        setSessionError(null);
+      }).catch(err => {
+        if (!signal.aborted) setConnectionError(toAirlockApiError(err));
       });
-
     return () => controller.abort();
-  }, [packId]);
+  }, [packId, attempt]);
 
-  const handleSelectPack = (nextPack: PackId) => {
-    if (nextPack === packId) return;
-    setPackError(null);
-    setSessionTainted(false);
-    void rotateSession();
-    router.replace(`/?pack=${nextPack}`, { scroll: false });
-  };
+  const origin = useSyncExternalStore(
+    () => () => {},
+    () => window.location.origin,
+    () => "",
+  );
 
-  const selectTab = useCallback((nextTab: WorkspaceTab) => {
-    setActiveTab(nextTab);
-    if (nextTab === "queue") {
-      setAuditRefreshSignal((n) => n + 1);
+  useEffect(() => {
+    if (dialog) modal.current?.showModal();
+    else modal.current?.close();
+  }, [dialog]);
+
+  const current = pack?.pack_id === packId ? pack : null;
+  const connected = !!current && !!session && !connectionError;
+  const serverUrl = BACKEND_BASE_URL || origin;
+  const endpoint = serverUrl + (current?.mcp_endpoint_path || "/mcp/" + packId);
+  const snippet = buildMcpClientConfigSnippet(serverUrl || "https://your-space.hf.space", packId);
+  const error = connectionError ?? sessionError;
+
+  function changePack(next: PackId) {
+    if (packId === next) return;
+    setSession(null);
+    setTainted(false);
+    setSessionTaintReasons([]);
+    setConnectionError(null);
+    setSessionError(null);
+    router.replace("/?pack=" + next, {scroll: false});
+  }
+
+  async function newSession() {
+    setRotating(true);
+    try {
+      setSession(await mintSession());
+      setSessionError(null);
+      setTainted(false);
+      setSessionTaintReasons([]);
+      setDialog(null);
+    } catch (err) {
+      setSessionError(toAirlockApiError(err));
+    } finally {
+      setRotating(false);
     }
-  }, []);
+  }
 
-  const handleProviderChange = (provider: LlmProvider) => {
-    setLastExecutionMode(null);
-    if (provider === "") {
-      setByok((prev) => ({
-        ...prev,
-        provider: "",
-        model: "",
-        apiKey: "",
-      }));
+  async function checkServer() {
+    if (!connected) {
+      setConnectionError(null);
+      setAttempt(n => n + 1);
       return;
     }
-    setByok((prev) => ({
-      ...prev,
-      provider,
-      model: DEFAULT_PROVIDER_MODELS[provider] ?? "",
-    }));
-  };
-
-  const handleCopy = async (text: string, which: "endpoint" | "snippet") => {
     try {
-      await navigator.clipboard.writeText(text);
-      if (which === "endpoint") {
-        setCopiedEndpoint(true);
-        setTimeout(() => setCopiedEndpoint(false), 1800);
-      } else {
-        setCopiedSnippet(true);
-        setTimeout(() => setCopiedSnippet(false), 1800);
-      }
-    } catch {
-      // Clipboard unavailable
+      setReady(await fetchReadyStatus());
+    } catch (err) {
+      setConnectionError(toAirlockApiError(err));
     }
+  }
+
+  function navigate(next: WorkspaceTab) {
+    setTab(next);
+    if (next === "queue") setRefresh(n => n + 1);
+    window.scrollTo(0, 0);
+  }
+
+  const recordSessionTaint = (value: boolean, reasons?: TaintReason[]) => {
+    if (!value) return;
+    setTainted(true);
+    if (!reasons?.length) return;
+    const ownReasons = reasons.filter(r => r.origin !== "session_inherited");
+    if (!ownReasons.length) return;
+    setSessionTaintReasons(prev => {
+      const next = [...prev];
+      for (const reason of ownReasons) {
+        if (!next.some(item => item.origin === reason.origin && item.code === reason.code)) {
+          next.push(reason);
+        }
+      }
+      return next.slice(-6);
+    });
   };
 
-  const activePackMeta = PACK_META[packId];
+  const sessionTaintSummary = (() => {
+    if (!sessionTaintReasons.length) return "";
+    const labels: string[] = [];
+    for (const r of sessionTaintReasons) {
+      const lbl = r.origin === "source_channel" ? r.label : taintOriginLabel(r.origin);
+      if (lbl && !labels.includes(lbl)) labels.push(lbl);
+    }
+    return labels.join(", ");
+  })();
 
-  const tabs: { id: WorkspaceTab; label: string; icon: typeof Terminal }[] = [
-    { id: "wire", label: "Wire Proof Inspector", icon: Terminal },
-    { id: "pdf", label: "PDF Redactor", icon: FileSearch },
-    { id: "queue", label: "Approval Queue & Audit", icon: ClipboardList },
-    { id: "replay", label: "Policy Replay", icon: GitCompare },
-  ];
+  const common = {
+    packId, pack: current, sessionId: connected && !rotating ? session.session_id : null,
+    onSessionTainted: recordSessionTaint,
+    onAuditMutated: () => setRefresh(n => n + 1),
+    onBusy: setBusy, busy: busy || rotating,
+  };
 
-  return (
-    <div className="min-h-screen flex flex-col bg-[#F8FAFC] text-[#0F172A]">
-      {/* Primary Top Console Header */}
-      <header className="sticky top-0 z-30 border-b border-slate-200 bg-white">
-        <div className="mx-auto max-w-[1440px] px-4 sm:px-5">
-          <div className="min-h-14 py-2 flex flex-wrap items-center justify-between gap-3">
-            {/* Brand + Pack Switcher */}
-            <div className="flex flex-wrap items-center gap-3">
-              <div className="flex items-center gap-2 pr-3 border-r border-slate-200">
-                <span className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-slate-200 bg-slate-900 text-white">
-                  <Shield className="h-4 w-4" strokeWidth={1.75} />
-                </span>
-                <div className="leading-tight">
-                  <div className="text-sm font-semibold tracking-tight text-slate-900">
-                    AgentAirlock
-                  </div>
-                  <div className="font-mono text-[10px] text-slate-500">
-                    MCP Security Gateway
-                  </div>
-                </div>
-              </div>
-
-              {/* Domain Pack Switcher (?pack=clinical|fintech|sql|ops) */}
-              <nav aria-label="Domain packs" className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 p-0.5">
-                {PACK_ORDER.map((id) => {
-                  const selected = id === packId;
-                  return (
-                    <button
-                      key={id}
-                      type="button"
-                      onClick={() => handleSelectPack(id)}
-                      className={`rounded px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
-                        selected
-                          ? "bg-white text-slate-900 shadow-2xs ring-1 ring-slate-200"
-                          : "text-slate-600 hover:text-slate-900"
-                      }`}
-                    >
-                      {PACK_META[id].label}
-                    </button>
-                  );
-                })}
-              </nav>
-            </div>
-
-            {/* Live Ready Indicator + Session + Execution Mode + BYOK Trigger */}
-            <div className="flex flex-wrap items-center gap-2">
-              {/* Backend /ready Status Indicator */}
-              <button
-                type="button"
-                onClick={() => void refreshReady()}
-                title="Refresh GET /ready backend status"
-                className={`inline-flex items-center gap-1.5 rounded border px-2 py-1 text-xs font-mono transition-colors cursor-pointer ${
-                  readyStatus?.status === "ready"
-                    ? "border-emerald-200 bg-emerald-50/70 text-emerald-800 hover:bg-emerald-50"
-                    : "border-rose-200 bg-rose-50 text-rose-800 hover:bg-rose-100/70"
-                }`}
-              >
-                <Activity className="h-3.5 w-3.5 shrink-0" />
-                {readyStatus?.status === "ready" ? (
-                  <span>
-                    {formatDialectLabel(readyStatus.dialect)} · ONNX NER:{" "}
-                    {formatOnnxLabel(readyStatus.onnx_ner)}
-                  </span>
-                ) : (
-                  <span>Backend Offline</span>
-                )}
-              </button>
-
-              {/* Ephemeral Session Badge (RAM only) */}
-              <div className="inline-flex items-center rounded border border-slate-200 bg-slate-50 text-xs">
-                <span
-                  className="px-2 py-1 font-mono text-[11px] text-slate-700"
-                  title={
-                    sessionId
-                      ? `In-memory X-Airlock-Session (TTL ${sessionTtl ?? 900}s): ${sessionId}`
-                      : "No active vault session"
-                  }
-                >
-                  sess: {truncateSession(sessionId)}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => void rotateSession()}
-                  disabled={isMintingSession}
-                  className="inline-flex items-center gap-1 border-l border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer rounded-r"
-                >
-                  <RefreshCw
-                    className={`h-3 w-3 ${isMintingSession ? "animate-spin" : ""}`}
-                  />
-                  Rotate Session
-                </button>
-              </div>
-
-              {/* Sticky Session Taint Alert Badge */}
-              {sessionTainted && (
-                <button
-                  type="button"
-                  onClick={() => void rotateSession()}
-                  disabled={isMintingSession}
-                  title="Sticky session taint is active on the current vault session. Click to mint a fresh untainted session."
-                  className="inline-flex items-center gap-1.5 rounded border border-purple-300 bg-purple-50 px-2.5 py-1 text-xs font-semibold text-purple-900 hover:bg-purple-100 disabled:opacity-50 transition-colors cursor-pointer"
-                >
-                  <span className="h-1.5 w-1.5 rounded-full bg-rose-600 shrink-0" />
-                  <span>Session Tainted — Rotate to Clear</span>
-                </button>
-              )}
-
-              {/* Execution Mode Badge */}
-              <ExecutionModeBadge
-                mode={derivedExecutionMode}
-                provider={byok.provider || undefined}
-              />
-
-              {/* BYOK Drawer Toggle */}
-              <button
-                type="button"
-                onClick={() => setShowByokDrawer((v) => !v)}
-                className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
-                  showByokDrawer || byok.apiKey || byok.simulate429
-                    ? "border-blue-300 bg-blue-50 text-blue-800"
-                    : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
-                }`}
-              >
-                <Sliders className="h-3.5 w-3.5" />
-                BYOK & Mode
-                {showByokDrawer ? (
-                  <ChevronUp className="h-3.5 w-3.5" />
-                ) : (
-                  <ChevronDown className="h-3.5 w-3.5" />
-                )}
-              </button>
-            </div>
-          </div>
+  return <>
+    <header className="top">
+      <div className="bar">
+        <Brand/>
+        <nav aria-label="Playground tools">
+          {tabs.map(id => {
+            const {icon: Icon, label, help} = views[id];
+            return <Button key={id} title={help} aria-current={tab === id ? "page" : undefined}
+              onClick={() => navigate(id)}><Icon/>{label}</Button>;
+          })}
+        </nav>
+        <div className="utilities">
+          <Button className="connection" title="Check the connection to the AgentAirlock server" disabled={busy || rotating} onClick={checkServer}>
+            <i className={connectionError ? "offline" : connected && ready?.status === "ready" ? "online" : ""}/>
+            {connectionError ? "Offline" : connected ? (ready?.status === "ready" ? "Connected" : "Not ready") : "Connecting…"}
+          </Button>
+          <Button className="icon" aria-label="How it works" title="Learn how to run a test and read a decision" onClick={() => setDialog("help")}><CircleHelp/></Button>
+          <Button className="icon" aria-label="Settings" title="View server details, start a new session or connect an MCP client" onClick={() => setDialog("settings")}><Settings2/></Button>
         </div>
+      </div>
+    </header>
 
-        {/* MCP Endpoint Bar & Context Strip */}
-        <div className="border-t border-slate-200 bg-slate-50/75">
-          <div className="mx-auto max-w-[1440px] px-4 sm:px-5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="flex flex-wrap items-center gap-2 min-w-0">
-              <span className="font-semibold text-slate-800">
-                {packConfig?.name || activePackMeta.label}
-              </span>
-              <span className="text-slate-400">·</span>
-              <span className="text-slate-600 truncate">
-                {packConfig?.tagline || activePackMeta.tagline}
-              </span>
-            </div>
+    <main>
+      <div className="intro">
+        <div><h1>{views[tab].title}</h1><p>{views[tab].help}</p></div>
+        {tab === "wire" && <div className="segments modes" role="group" aria-label="How to run the test">
+          <Button aria-pressed={mode === "local"} disabled={busy} title="Download and run a Q8 model in your browser without an API key"
+            onClick={() => setMode("local")}><Cpu/>Local AI</Button>
+          <Button aria-pressed={mode === "cloud"} disabled={busy} title="Choose OpenAI, Claude or Gemini and enter your own API key"
+            onClick={() => setMode("cloud")}><Sparkles/>API key</Button>
+          <Button aria-pressed={mode === "rules"} disabled={busy} title="Simulate a request using only the safety rules, without a model or download"
+            onClick={() => setMode("rules")}><FlaskConical/>Rules only</Button>
+        </div>}
+        {tab !== "wire" && <label className="scope">Scenario
+          <select value={packId} disabled={busy || rotating} onChange={e => changePack(e.target.value as PackId)}>
+            {PACK_ORDER.map(id => <option key={id} value={id}>{PACK_META[id].label}</option>)}
+          </select>
+        </label>}
+      </div>
 
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[11px] font-medium text-slate-500">
-                MCP Endpoint:
-              </span>
-              <div className="inline-flex items-center rounded border border-slate-200 bg-white">
-                <code className="px-2 py-0.5 font-mono text-[11px] text-slate-800 select-all">
-                  {mcpEndpointUrl}
-                </code>
-                <button
-                  type="button"
-                  onClick={() => void handleCopy(mcpEndpointUrl, "endpoint")}
-                  className="inline-flex items-center gap-1 border-l border-slate-200 px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
-                >
-                  {copiedEndpoint ? (
-                    <>
-                      <Check className="h-3 w-3 text-emerald-600" />
-                      Copied
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="h-3 w-3 text-slate-500" />
-                      Copy
-                    </>
-                  )}
-                </button>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowMcpSnippet((v) => !v)}
-                className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
-              >
-                <Code2 className="h-3 w-3 text-slate-500" />
-                Cursor / Claude JSON
-                {showMcpSnippet ? (
-                  <ChevronUp className="h-3 w-3" />
-                ) : (
-                  <ChevronDown className="h-3 w-3" />
-                )}
-              </button>
-            </div>
-          </div>
+      {error && <div className="notice bad" role="alert">
+        <ShieldAlert/><div className="grow">
+          <strong>{connectionError ? "Can’t connect to the playground" : "Couldn’t start a new session"}</strong>
+          <p>Check that the server at <code>{serverUrl || "this server"}</code> is running and allows this site.</p>
+          <Disclosure label="Connection details" title="Show the connection error"><p>{error.message}</p></Disclosure>
         </div>
+        <Button className="secondary" title="Reconnect and start a new session" onClick={() => void (connectionError ? checkServer() : newSession())}>Try again</Button>
+      </div>}
 
-        {/* Collapsible Cursor / Claude Desktop MCP JSON Drawer */}
-        {showMcpSnippet && (
-          <div className="border-t border-slate-200 bg-white">
-            <div className="mx-auto max-w-[1440px] px-4 sm:px-5 py-3">
-              <div className="flex items-center justify-between gap-2 mb-2">
-                <div>
-                  <h3 className="text-xs font-semibold text-slate-900">
-                    Cursor & Claude Desktop Streamable HTTP MCP Configuration ({packId})
-                  </h3>
-                  <p className="text-[11px] text-slate-500">
-                    Zero-307 mounted endpoint. Bind directly in Cursor MCP settings or
-                    Claude Desktop config to route tool calls through AgentAirlock.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => void handleCopy(mcpSnippetJson, "snippet")}
-                  className="inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 cursor-pointer"
-                >
-                  {copiedSnippet ? (
-                    <>
-                      <Check className="h-3.5 w-3.5 text-emerald-600" />
-                      Copied JSON
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="h-3.5 w-3.5" />
-                      Copy JSON
-                    </>
-                  )}
-                </button>
-              </div>
-              <pre className="rounded-md border border-slate-200 bg-slate-900 p-3 font-mono text-xs text-slate-100 overflow-x-auto">
-                {mcpSnippetJson}
-              </pre>
-            </div>
-          </div>
-        )}
+      {tab === "wire" && <div className="scenarios" role="group" aria-label="Choose a scenario">
+        {PACK_ORDER.map(id => <Button key={id} aria-pressed={id === packId}
+          disabled={busy || rotating} onClick={() => changePack(id)}
+          title={PACK_META[id].help + (id !== packId ? " Switching scenarios starts a new session." : "")}>
+          <ScenarioArt id={id}/><span><strong>{PACK_META[id].label}</strong><small>{PACK_META[id].tagline}</small></span>
+          {packId === id && <Check className="selected"/>}
+        </Button>)}
+      </div>}
 
-        {/* Collapsible BYOK Drawer (Strictly React Memory State) */}
-        {showByokDrawer && (
-          <div className="border-t border-slate-200 bg-blue-50/35">
-            <div className="mx-auto max-w-[1440px] px-4 sm:px-5 py-3.5">
-              <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-                <div className="flex items-center gap-2">
-                  <KeyRound className="h-4 w-4 text-blue-700" />
-                  <span className="text-xs font-semibold text-slate-900">
-                    Bring Your Own Key (BYOK) & Execution Mode Controls
-                  </span>
-                  <span className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[10px] text-slate-600">
-                    React RAM only · Never persisted
-                  </span>
-                </div>
-                <label className="inline-flex items-center gap-2 rounded border border-amber-200 bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-900 cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={byok.simulate429}
-                    onChange={(e) => {
-                      const checked = e.target.checked;
-                      setLastExecutionMode(null);
-                      setByok((prev) => ({ ...prev, simulate429: checked }));
-                    }}
-                    className="h-3.5 w-3.5 rounded border-amber-400 text-amber-700 focus:ring-amber-600"
-                  />
-                  Simulate 429 Fallback
-                </label>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div>
-                  <label
-                    htmlFor="byok-provider"
-                    className="block text-xs font-medium text-slate-700 mb-1"
-                  >
-                    X-LLM-Provider
-                  </label>
-                  <select
-                    id="byok-provider"
-                    value={byok.provider}
-                    onChange={(e) =>
-                      handleProviderChange(e.target.value as LlmProvider)
-                    }
-                    className="w-full rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
-                  >
-                    <option value="">Deterministic Simulation (No Key)</option>
-                    <option value="openai">openai</option>
-                    <option value="anthropic">anthropic</option>
-                    <option value="gemini">gemini</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="byok-model"
-                    className="block text-xs font-medium text-slate-700 mb-1"
-                  >
-                    X-LLM-Model
-                  </label>
-                  <input
-                    id="byok-model"
-                    type="text"
-                    value={byok.model}
-                    disabled={!byok.provider}
-                    onChange={(e) =>
-                      setByok((prev) => ({ ...prev, model: e.target.value }))
-                    }
-                    placeholder={
-                      byok.provider
-                        ? DEFAULT_PROVIDER_MODELS[byok.provider]
-                        : "Deterministic Tier-0 Engine"
-                    }
-                    className="w-full rounded-md border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 disabled:bg-slate-100 disabled:text-slate-500 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
-                  />
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="byok-key"
-                    className="block text-xs font-medium text-slate-700 mb-1"
-                  >
-                    X-LLM-Key (stripped at ASGI edge)
-                  </label>
-                  <div className="relative">
-                    <input
-                      id="byok-key"
-                      type={showApiKey ? "text" : "password"}
-                      value={byok.apiKey}
-                      disabled={!byok.provider}
-                      autoComplete="off"
-                      onChange={(e) => {
-                        setLastExecutionMode(null);
-                        setByok((prev) => ({ ...prev, apiKey: e.target.value }));
-                      }}
-                      placeholder={
-                        byok.provider
-                          ? `Enter ${byok.provider} API key...`
-                          : "Select provider to enable BYOK"
-                      }
-                      className="w-full rounded-md border border-slate-200 bg-white pl-2.5 pr-8 py-1.5 font-mono text-xs text-slate-900 disabled:bg-slate-100 disabled:text-slate-500 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
-                    />
-                    <button
-                      type="button"
-                      disabled={!byok.provider}
-                      onClick={() => setShowApiKey((v) => !v)}
-                      aria-label={showApiKey ? "Hide API key" : "Show API key"}
-                      className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 disabled:opacity-40"
-                    >
-                      {showApiKey ? (
-                        <EyeOff className="h-3.5 w-3.5" />
-                      ) : (
-                        <Eye className="h-3.5 w-3.5" />
-                      )}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* Primary Workspace Navigation Tabs */}
-        <div className="border-t border-slate-200 bg-white">
-          <div className="mx-auto max-w-[1440px] px-4 sm:px-5">
-            <nav aria-label="Workspace views" className="-mb-px flex items-center gap-1 overflow-x-auto">
-              {tabs.map((tab) => {
-                const Icon = tab.icon;
-                const active = activeTab === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    onClick={() => selectTab(tab.id)}
-                    className={`inline-flex items-center gap-2 border-b-2 px-3.5 py-2.5 text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
-                      active
-                        ? "border-blue-700 text-blue-700"
-                        : "border-transparent text-slate-600 hover:border-slate-300 hover:text-slate-900"
-                    }`}
-                  >
-                    <Icon className="h-3.5 w-3.5" strokeWidth={1.75} />
-                    {tab.label}
-                  </button>
-                );
-              })}
-            </nav>
-          </div>
+      {tainted && (tab === "wire" || tab === "pdf") && <div className="notice wait">
+        <ShieldAlert/><div className="grow"><strong>This session includes untrusted content.</strong>
+          <p>{sessionTaintSummary
+            ? `This session became restricted after: ${sessionTaintSummary}. Risky actions stay restricted until you start a new session.`
+            : "Risky actions stay restricted until you start a new session."}</p>
         </div>
-      </header>
+        <Button className="secondary small" disabled={busy || rotating} title="Start a fresh session to test trusted content again" onClick={newSession}>
+          <RefreshCw/>New session
+        </Button>
+      </div>}
 
-      {/* Main Workspace Canvas */}
-      <main className="mx-auto w-full max-w-[1440px] flex-1 px-4 sm:px-5 py-5 space-y-4">
-        {readyError && (
-          <ErrorBanner
-            error={readyError}
-            onDismiss={() => setReadyError(null)}
-            titleOverride="Backend readiness probe (/ready) failed"
-          />
-        )}
-        {packError && !readyError && (
-          <ErrorBanner
-            error={packError}
-            onDismiss={() => setPackError(null)}
-            titleOverride={`Failed to load domain pack "${packId}"`}
-          />
-        )}
+      <div hidden={tab !== "wire"}>
+        {mode === "local" && <LocalModelPanel local={local} busy={busy}/>}
+        <WireInspector key={packId} {...common} sessionTainted={tainted}
+          mode={mode} local={local} byok={byok} onByokChange={setByok} onOpenApprovalQueue={() => {setHistory(false); navigate("queue");}}/>
+      </div>
+      <div hidden={tab !== "pdf"}>
+        <PdfRedactor key={packId} {...common}/>
+      </div>
+      <div hidden={tab !== "queue"}>
+        <ApprovalQueue key={packId} {...common} refreshSignal={refresh} history={history} onHistoryChange={setHistory}
+          reviewerToken={reviewerToken} onReviewerTokenChange={setReviewerToken}
+          reviewerId={reviewerId} onReviewerIdChange={setReviewerId}/>
+      </div>
+      <div hidden={tab !== "replay"}>
+        <PolicyReplay key={packId} {...common}/>
+      </div>
+    </main>
 
-        <div className={activeTab === "wire" ? "block" : "hidden"}>
-          <WireInspector
-            key={`wire-${packId}`}
-            packId={packId}
-            pack={packConfig?.pack_id === packId ? packConfig : null}
-            sessionId={sessionId}
-            sessionTainted={sessionTainted}
-            isRotatingSession={isMintingSession}
-            byok={byok}
-            onExecutionModeChange={(mode) => setLastExecutionMode(mode)}
-            onSessionTainted={(isTainted) => {
-              if (isTainted) setSessionTainted(true);
-            }}
-            onRotateSession={() => void rotateSession()}
-            onAuditMutated={() => setAuditRefreshSignal((n) => n + 1)}
-            onOpenApprovalQueue={() => selectTab("queue")}
-          />
+    <dialog ref={modal} onCancel={() => setDialog(null)} aria-labelledby="dialog-heading">
+      <div className="panel-head">
+        <h2 id="dialog-heading">{dialog === "help" ? "How AgentAirlock works" : "Settings"}</h2>
+        <Button className="icon" title="Close this window" aria-label="Close" onClick={() => setDialog(null)}><X/></Button>
+      </div>
+      {dialog === "help" ? <div className="pad stack guide">
+        <p>AgentAirlock checks what an AI can see and do. Try the sample request first. No account or API key is needed.</p>
+        <h3><Cpu/>Local AI</h3>
+        <p>Choose an 8-bit model and download it once. The server hides detected personal details, then the model on this device suggests an action. The server applies the rules to that action and your original values. You still need a connection to AgentAirlock.</p>
+        <h3><FlaskConical/>Rules only</h3>
+        <p>Choose an example and run it. The server hides detected personal details, then checks the selected action and its values against the rules. Editing the text alone won’t change the selected action.</p>
+        <h3><Sparkles/>API key</h3>
+        <p>Your provider receives the masked request and action details and can propose a different action. The same rules check its proposal. Use sample data because detection can miss details. Provider charges may apply.</p>
+        <h3><ClipboardCheck/>Read the decision</h3>
+        <p>Allowed means the action passed the check. Blocked means a rule stopped it. Needs review means someone with reviewer access must decide. Tests can create review items and history entries, but won’t move real money.</p>
+        <p>Use Check a PDF to preview hidden details without calling a model. Test rules lets you try a change without applying it.</p>
+      </div> : <div className="pad stack">
+        <h3>Server and session</h3>
+        <code>{serverUrl || "this server"}</code>
+        <p>Database: {ready?.dialect || "Unavailable"}<br/>Name detection: {ready?.onnx_ner ? (ready.onnx_ner_model ? `${ready.onnx_ner} (${ready.onnx_ner_model})` : ready.onnx_ner) : "Unavailable"}<br/>Injection detector: {ready?.onnx_injection ? (ready.onnx_injection_model ? `${ready.onnx_injection} (${ready.onnx_injection_model})` : ready.onnx_injection) : "Unavailable"}</p>
+        {session && <><p>Session ID · {session.ttl_seconds} seconds</p><code>{session.session_id}</code></>}
+        <div className="row">
+          <Button className="secondary" disabled={busy || rotating} title="Check whether the server is available" onClick={checkServer}>Check connection</Button>
+          <Button className="secondary" disabled={!connected || busy || rotating} title="Reset the session’s trust state and get a new session ID" onClick={newSession}>New session</Button>
         </div>
-
-        <div className={activeTab === "pdf" ? "block" : "hidden"}>
-          <PdfRedactor
-            key={`pdf-${packId}`}
-            packId={packId}
-            pack={packConfig?.pack_id === packId ? packConfig : null}
-            sessionId={sessionId}
-            onSessionTainted={(isTainted) => {
-              if (isTainted) setSessionTainted(true);
-            }}
-            onAuditMutated={() => setAuditRefreshSignal((n) => n + 1)}
-          />
-        </div>
-
-        <div className={activeTab === "queue" ? "block" : "hidden"}>
-          <ApprovalQueue
-            packId={packId}
-            sessionId={sessionId}
-            refreshSignal={auditRefreshSignal}
-            reviewerToken={reviewerToken}
-            onReviewerTokenChange={setReviewerToken}
-            reviewerId={reviewerId}
-            onReviewerIdChange={setReviewerId}
-          />
-        </div>
-
-        <div className={activeTab === "replay" ? "block" : "hidden"}>
-          <PolicyReplay
-            key={`replay-${packId}`}
-            packId={packId}
-            pack={packConfig?.pack_id === packId ? packConfig : null}
-            sessionId={sessionId}
-          />
-        </div>
-      </main>
-
-      {/* Subtle Operational Footer */}
-      <footer className="border-t border-slate-200 bg-white py-2.5">
-        <div className="mx-auto max-w-[1440px] px-4 sm:px-5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 font-mono">
-          <span>
-            AgentAirlock Static Console · Backend: {BACKEND_BASE_URL}
-          </span>
-          <span>
-            Zero localStorage secret persistence · Pure static export (out/)
-          </span>
-        </div>
-      </footer>
-    </div>
-  );
+        <ErrorBanner error={error}/>
+        <h3>Connect another app</h3>
+        <p>Use this MCP address for {PACK_META[packId].label} in a compatible client such as Cursor or Claude Desktop.</p>
+        <code>{endpoint}</code><div className="row"><CopyButton value={endpoint} label="address"/><CopyButton value={snippet} label="JSON"/></div>
+        <Disclosure label="Client configuration" title="Show the JSON settings for your MCP client"><pre>{snippet}</pre></Disclosure>
+      </div>}
+    </dialog>
+  </>;
 }

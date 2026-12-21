@@ -17,9 +17,9 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "AgentAirlock Console — MCP Security Gateway & Policy Firewall",
+  title: "AgentAirlock | AI safety playground",
   description:
-    "Enterprise security gateway console for PII tokenization, capability taint isolation, two-phase commit approvals, and deterministic policy replay.",
+    "Test AI requests, hide sensitive details in PDFs, review proposed changes and try safety rules.",
 };
 
 export default function RootLayout({
@@ -32,7 +32,7 @@ export default function RootLayout({
       lang="en"
       className={`${ibmPlexSans.variable} ${jetbrainsMono.variable}`}
     >
-      <body className="min-h-screen bg-[#F8FAFC] text-[#0F172A] antialiased selection:bg-blue-100 selection:text-blue-900">
+      <body>
         {children}
       </body>
     </html>

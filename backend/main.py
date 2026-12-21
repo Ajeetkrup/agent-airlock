@@ -5,13 +5,16 @@ from __future__ import annotations
 import contextlib
 import importlib
 import inspect
+import mimetypes
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping
+from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 from core.bulkheads import BulkheadRuntime
 from core.db import Database
@@ -54,6 +57,15 @@ def _parse_allowed_origins() -> list[str]:
 
 def _is_onnx_enabled() -> bool:
     return os.getenv("ENABLE_ONNX_NER", "true").strip().lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
+
+
+def _is_onnx_injection_enabled() -> bool:
+    return os.getenv("ENABLE_ONNX_INJECTION", "true").strip().lower() not in {
         "0",
         "false",
         "no",
@@ -129,6 +141,11 @@ def create_app(enabled_modules: str | None = None) -> FastAPI:
             application.state.vault = pii_vault
             application.state.llm_router = llm_router
             application.state.onnx_ner_status = "disabled" if not _is_onnx_enabled() else "not_loaded"
+            application.state.onnx_ner_model = None
+            application.state.onnx_injection_status = (
+                "disabled" if not _is_onnx_injection_enabled() else "not_loaded"
+            )
+            application.state.onnx_injection_model = None
 
             for hook in list(getattr(application.state, "lifespan_hooks", [])):
                 cm = _invoke_lifespan_hook(hook, application)
@@ -147,6 +164,9 @@ def create_app(enabled_modules: str | None = None) -> FastAPI:
     application.state.lifespan_hooks = []
     application.state.module_metadata = {}
     application.state.onnx_ner_status = "disabled"
+    application.state.onnx_ner_model = None
+    application.state.onnx_injection_status = "disabled"
+    application.state.onnx_injection_model = None
 
     allowed_origins = _parse_allowed_origins()
     allowed_origins_set = set(allowed_origins)
@@ -216,12 +236,27 @@ def create_app(enabled_modules: str | None = None) -> FastAPI:
                 "disabled" if not onnx_enabled else "not_loaded",
             )
         )
+        onnx_ner_model = getattr(application.state, "onnx_ner_model", None)
         if "airlock" in resolved_modules and onnx_enabled:
             onnx_ok = onnx_status == "loaded"
         else:
             onnx_ok = onnx_status in {"loaded", "disabled"}
 
-        is_ready = db_ok and pools_ok and onnx_ok
+        injection_enabled = _is_onnx_injection_enabled()
+        injection_status = str(
+            getattr(
+                application.state,
+                "onnx_injection_status",
+                "disabled" if not injection_enabled else "not_loaded",
+            )
+        )
+        injection_model = getattr(application.state, "onnx_injection_model", None)
+        if "airlock" in resolved_modules and injection_enabled:
+            injection_ok = injection_status == "loaded"
+        else:
+            injection_ok = injection_status in {"loaded", "disabled"}
+
+        is_ready = db_ok and pools_ok and onnx_ok and injection_ok
         detail: str | None = None
         if not is_ready:
             reasons: list[str] = []
@@ -231,6 +266,8 @@ def create_app(enabled_modules: str | None = None) -> FastAPI:
                 reasons.append("bulkhead pools unavailable")
             if not onnx_ok:
                 reasons.append(f"ONNX NER status={onnx_status}")
+            if not injection_ok:
+                reasons.append(f"ONNX injection status={injection_status}")
             detail = "; ".join(reasons)
 
         payload = ReadyResponse(
@@ -238,6 +275,9 @@ def create_app(enabled_modules: str | None = None) -> FastAPI:
             db="ok" if db_ok else "unavailable",
             dialect=db.dialect if db is not None else "unknown",
             onnx_ner=onnx_status,
+            onnx_ner_model=str(onnx_ner_model) if onnx_ner_model else None,
+            onnx_injection=injection_status,
+            onnx_injection_model=str(injection_model) if injection_model else None,
             pdf_pool="ready" if pools_ok else "unavailable",
             cpu_pool="ready" if pools_ok else "unavailable",
             enabled_modules=list(resolved_modules),
@@ -247,6 +287,36 @@ def create_app(enabled_modules: str | None = None) -> FastAPI:
 
     for mod_name in resolved_modules:
         _register_module(application, mod_name)
+
+    static_ui_raw = os.getenv("STATIC_UI_DIR", "").strip()
+    if static_ui_raw:
+        static_ui_dir = Path(static_ui_raw)
+        if (static_ui_dir / "index.html").is_file():
+            mimetypes.add_type("application/wasm", ".wasm")
+            static_app = StaticFiles(directory=str(static_ui_dir), html=True)
+
+            async def _static_with_isolation_headers(
+                scope: MutableMapping[str, Any],
+                receive: Callable[[], Awaitable[MutableMapping[str, Any]]],
+                send: Callable[[MutableMapping[str, Any]], Awaitable[None]],
+            ) -> None:
+                async def _wrapped_send(message: MutableMapping[str, Any]) -> None:
+                    if message.get("type") == "http.response.start":
+                        headers = list(message.get("headers") or [])
+                        existing = {k.lower() for k, _ in headers}
+                        for key, val in (
+                            (b"cross-origin-opener-policy", b"same-origin"),
+                            (b"cross-origin-embedder-policy", b"require-corp"),
+                            (b"cross-origin-resource-policy", b"cross-origin"),
+                        ):
+                            if key not in existing:
+                                headers.append((key, val))
+                        message = {**message, "headers": headers}
+                    await send(message)
+
+                await static_app(scope, receive, _wrapped_send)
+
+            application.mount("/", _static_with_isolation_headers, name="playground")
 
     return application
 

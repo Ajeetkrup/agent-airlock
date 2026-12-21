@@ -1,151 +1,47 @@
-"use client";
-
-import { AlertTriangle, Lock, ShieldAlert, X } from "lucide-react";
+import { CircleAlert, X } from "lucide-react";
 import type { AirlockApiError } from "@/lib/api-client";
+import { Button, Disclosure } from "./Controls";
 
-interface ErrorBannerProps {
-  error: AirlockApiError | null;
-  onDismiss?: () => void;
-  titleOverride?: string;
-  context?: "approval" | "session";
-}
+type Context = "approval" | "session" | "pdf" | "rules";
 
-function getBannerMeta(
-  error: AirlockApiError,
-  context: "approval" | "session" = "session",
-) {
+function explain(error: AirlockApiError, context: Context) {
+  if (error.code === "LOCAL_MODEL_ERROR") return ["Local AI couldn’t finish", error.message];
+  if (error.code.startsWith("LLM_UPSTREAM")) return ["The AI provider couldn’t complete the request", "Check your key and model name, or switch to Simulation."];
   switch (error.status) {
-    case 401:
-      return {
-        title: "401 Unminted Session — Ephemeral vault session required",
-        hint: "Click Rotate Session in the top bar to mint a fresh in-memory X-Airlock-Session.",
-        containerClass: "border-amber-300 bg-amber-50 text-amber-950",
-        badgeClass: "border-amber-300 bg-white text-amber-900",
-        icon: Lock,
-      };
-    case 403:
-      return {
-        title: "403 Forbidden — Reviewer authentication required",
-        hint: "Provide a valid X-Reviewer-Token in memory (local dev default: dev-reviewer-token).",
-        containerClass: "border-rose-300 bg-rose-50 text-rose-900",
-        badgeClass: "border-rose-300 bg-white text-rose-800",
-        icon: Lock,
-      };
-    case 409:
-      return {
-        title: "409 Conflict — Idempotency / State guard triggered",
-        hint: "Airlock blocked a duplicate idempotency key or concurrent state transition atomically.",
-        containerClass: "border-amber-300 bg-amber-50 text-amber-950",
-        badgeClass: "border-amber-300 bg-white text-amber-900",
-        icon: ShieldAlert,
-      };
-    case 410:
-      return {
-        title:
-          context === "approval"
-            ? "410 VAULT_EXPIRED — Ephemeral PII session expired before approval"
-            : "410 VAULT_EXPIRED — Active vault session expired",
-        hint:
-          context === "approval"
-            ? "Live detokenization tokens are no longer in RAM. The 2PC approval was fail-closed and logged to the Audit Ledger."
-            : "Your ephemeral X-Airlock-Session expired or was evicted from RAM. Click Rotate Session in the top bar to mint a fresh session and retry.",
-        containerClass: "border-red-300 bg-slate-100 text-red-900",
-        badgeClass: "border-red-300 bg-white text-red-800",
-        icon: AlertTriangle,
-      };
-    case 413:
-      return {
-        title: "413 Payload Too Large — PDF or body bulkhead limit exceeded",
-        hint: "Airlock enforces strict 10 MB upload, 25-page, and 2400 pt MediaBox caps before rendering.",
-        containerClass: "border-rose-300 bg-rose-50 text-rose-900",
-        badgeClass: "border-rose-300 bg-white text-rose-800",
-        icon: ShieldAlert,
-      };
+    case 0: return ["Can’t reach AgentAirlock", "Make sure the server is running, then try again."];
+    case 401: return ["Session unavailable", "Start a new session from Settings and try again."];
+    case 403: return ["Reviewer access required", "Check the reviewer token for this server."];
+    case 409: return context === "approval"
+      ? ["This request has already been reviewed", "Check the latest decision in the activity history."]
+      : ["Duplicate request stopped", "A change with this request ID already exists. Use a new ID for a separate test."];
+    case 410: return context === "approval"
+      ? ["The original session expired", "The private details are no longer available. Run the request again to submit a new change."]
+      : ["Your session expired", "Start a new session from Settings and try again."];
+    case 413: return ["Request too large", "Use a smaller file or less text. PDFs can have up to 25 pages and 10 MB, with pages up to 2,400 points per side."];
     case 422:
-      return {
-        title: "422 Fail-Closed Rejection — Unsafe document or invalid policy",
-        hint: "Hybrid raster scans, encrypted PDFs, embedded JavaScript, or malformed YAML policies are rejected fail-closed.",
-        containerClass: "border-rose-300 bg-rose-50 text-rose-900",
-        badgeClass: "border-rose-300 bg-white text-rose-800",
-        icon: ShieldAlert,
-      };
-    case 429:
-      return {
-        title: "429 Rate Limit / Bulkhead Saturated",
-        hint: "Per-IP rate limiter or pool admission semaphore rejected the burst cleanly.",
-        containerClass: "border-amber-300 bg-amber-50 text-amber-950",
-        badgeClass: "border-amber-300 bg-white text-amber-900",
-        icon: AlertTriangle,
-      };
-    default:
-      return {
-        title:
-          error.status === 0
-            ? "Backend Connection Error"
-            : `HTTP ${error.status} — Request Failed`,
-        hint:
-          error.code === "BACKEND_UNREACHABLE"
-            ? "Start the FastAPI backend (uvicorn main:app --port 8000) or update NEXT_PUBLIC_BACKEND_URL."
-            : "Inspect the diagnostic code and traceparent below.",
-        containerClass: "border-rose-300 bg-rose-50 text-rose-900",
-        badgeClass: "border-rose-300 bg-white text-rose-800",
-        icon: AlertTriangle,
-      };
+      if (context === "pdf") return ["This PDF can’t be checked safely", "Choose a text PDF without a password, scanned pages or embedded scripts."];
+      if (context === "rules") return ["Check your rules", error.message];
+      return ["Check the request", "Check the action, its details and any amounts, then try again."];
+    case 429: return ["Too many requests", "Wait a moment before trying again."];
+    case 503: return ["The server is busy", "Wait a moment and try again."];
+    default: return ["The check couldn’t finish", "Try again or open the details below to find the cause."];
   }
 }
 
-export function ErrorBanner({
-  error,
-  onDismiss,
-  titleOverride,
-  context = "session",
-}: ErrorBannerProps) {
+export function ErrorBanner({error, onDismiss, context = "session"}: {
+  error: AirlockApiError | null; onDismiss?: () => void; context?: Context;
+}) {
   if (!error) return null;
-
-  const meta = getBannerMeta(error, context);
-  const Icon = meta.icon;
-
-  return (
-    <div
-      role="alert"
-      className={`rounded-md border px-3.5 py-3 text-sm ${meta.containerClass}`}
-    >
-      <div className="flex items-start justify-between gap-3">
-        <div className="flex items-start gap-2.5 min-w-0">
-          <Icon className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.75} />
-          <div className="min-w-0 space-y-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="font-semibold">
-                {titleOverride || meta.title}
-              </span>
-              <span
-                className={`rounded border px-1.5 py-0.5 font-mono text-[11px] font-medium ${meta.badgeClass}`}
-              >
-                {error.code}
-              </span>
-              {error.traceparent && (
-                <span className="font-mono text-[11px] opacity-80 truncate">
-                  trace: {error.traceparent}
-                </span>
-              )}
-            </div>
-            <p className="font-mono text-xs leading-relaxed break-words">
-              {error.message}
-            </p>
-            <p className="text-xs opacity-85">{meta.hint}</p>
-          </div>
-        </div>
-        {onDismiss && (
-          <button
-            type="button"
-            onClick={onDismiss}
-            aria-label="Dismiss alert"
-            className="rounded p-1 hover:bg-black/5 transition-colors shrink-0"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        )}
-      </div>
+  const [title, hint] = explain(error, context);
+  return <div role="alert" className="notice bad">
+    <CircleAlert/><div className="grow">
+      <strong>{title}</strong><p>{hint}</p>
+      <Disclosure label="Technical details" title="Show the server message and request reference">
+        <code>{error.status || ""} {error.code}</code>
+        {error.message !== hint && <p>{error.message}</p>}
+        {error.traceparent && <code>{error.traceparent}</code>}
+      </Disclosure>
     </div>
-  );
+    {onDismiss && <Button className="icon" title="Dismiss this message" aria-label="Dismiss" onClick={onDismiss}><X/></Button>}
+  </div>;
 }

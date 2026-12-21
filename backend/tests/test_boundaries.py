@@ -287,8 +287,8 @@ def test_fail_fast_on_unknown_enabled_module() -> None:
         create_app(enabled_modules="airlock,bogus")
 
 
-def test_openapi_31_contract_no_drift_all_13_endpoints_typed() -> None:
-    """R2-M7/L5/L7: docs/openapi.json matches live app.openapi(), all 13 endpoints typed, multipart & security documented."""
+def test_openapi_31_contract_no_drift_all_14_endpoints_typed() -> None:
+    """R2-M7/L5/L7: docs/openapi.json matches live app.openapi(), all 14 endpoints typed, multipart & security documented."""
     from main import create_app
 
     openapi_path = BACKEND_ROOT.parent / "docs" / "openapi.json"
@@ -304,10 +304,13 @@ def test_openapi_31_contract_no_drift_all_13_endpoints_typed() -> None:
     assert str(live_spec.get("openapi", "")).startswith("3.1.")
 
     paths = live_spec.get("paths") or {}
-    assert len(paths) == 13, f"Expected 13 OpenAPI paths, found {len(paths)}: {sorted(paths)}"
+    assert len(paths) == 14, f"Expected 14 OpenAPI paths, found {len(paths)}: {sorted(paths)}"
     assert "/health" in paths and "/ready" in paths
 
-    # Every one of the 13 endpoints must have a non-empty typed 200 response schema (zero bare `{}`).
+    local = paths["/v1/airlock/local-input"]["post"]["responses"]["200"]
+    assert local["content"]["application/json"]["schema"]["$ref"].endswith("/MaskedModelInput")
+
+    # Every one of the 14 endpoints must have a non-empty typed 200 response schema (zero bare `{}`).
     for path_key, methods in paths.items():
         for method_name, op in methods.items():
             resp_200 = (op.get("responses") or {}).get("200")
