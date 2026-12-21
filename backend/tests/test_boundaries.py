@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import json
 import sys
 from pathlib import Path
 
@@ -284,3 +285,74 @@ def test_fail_fast_on_unknown_enabled_module() -> None:
 
     with pytest.raises(ValueError, match="bogus"):
         create_app(enabled_modules="airlock,bogus")
+
+
+def test_openapi_31_contract_no_drift_all_13_endpoints_typed() -> None:
+    """R2-M7/L5/L7: docs/openapi.json matches live app.openapi(), all 13 endpoints typed, multipart & security documented."""
+    from main import create_app
+
+    openapi_path = BACKEND_ROOT.parent / "docs" / "openapi.json"
+    assert openapi_path.is_file(), f"Missing exported OpenAPI spec at {openapi_path}"
+    committed_spec = json.loads(openapi_path.read_text(encoding="utf-8"))
+
+    live_app = create_app(enabled_modules="airlock")
+    live_spec = live_app.openapi()
+
+    assert committed_spec == live_spec, (
+        "docs/openapi.json has drifted from live app.openapi(); re-export docs/openapi.json!"
+    )
+    assert str(live_spec.get("openapi", "")).startswith("3.1.")
+
+    paths = live_spec.get("paths") or {}
+    assert len(paths) == 13, f"Expected 13 OpenAPI paths, found {len(paths)}: {sorted(paths)}"
+    assert "/health" in paths and "/ready" in paths
+
+    # Every one of the 13 endpoints must have a non-empty typed 200 response schema (zero bare `{}`).
+    for path_key, methods in paths.items():
+        for method_name, op in methods.items():
+            resp_200 = (op.get("responses") or {}).get("200")
+            assert resp_200 is not None, f"{method_name.upper()} {path_key} missing 200 response"
+            content = resp_200.get("content") or {}
+            assert content, f"{method_name.upper()} {path_key} 200 response missing content"
+            for media_type, media_obj in content.items():
+                schema = media_obj.get("schema")
+                assert isinstance(schema, dict) and len(schema) > 0, (
+                    f"{method_name.upper()} {path_key} ({media_type}) has untyped empty schema {{}}"
+                )
+
+    # Specifically verify /health and /ready carry typed $ref schemas (HealthResponse / ReadyResponse).
+    health_schema = paths["/health"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+    assert "$ref" in health_schema and "HealthResponse" in health_schema["$ref"]
+
+    ready_200_schema = paths["/ready"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+    ready_503_schema = paths["/ready"]["get"]["responses"]["503"]["content"]["application/json"]["schema"]
+    assert "$ref" in ready_200_schema and "ReadyResponse" in ready_200_schema["$ref"]
+    assert "$ref" in ready_503_schema and "ReadyResponse" in ready_503_schema["$ref"]
+
+    # R2-L5: /v1/airlock/ingress multipart schema must document session_id.
+    ingress_rb = paths["/v1/airlock/ingress"]["post"]["requestBody"]["content"]
+    assert "multipart/form-data" in ingress_rb
+    multipart_props = ingress_rb["multipart/form-data"]["schema"].get("properties") or {}
+    assert "session_id" in multipart_props, (
+        f"Expected 'session_id' in multipart /v1/airlock/ingress OpenAPI schema, got {sorted(multipart_props)}"
+    )
+
+    # R2-L5: /v1/airlock/queue/{item_id}/decision must document X-Reviewer-Token security (or required header).
+    decision_op = paths["/v1/airlock/queue/{item_id}/decision"]["post"]
+    sec_reqs = decision_op.get("security") or []
+    sec_schemes = (live_spec.get("components") or {}).get("securitySchemes") or {}
+    has_security_scheme = any(
+        scheme_name in sec_schemes
+        and str(sec_schemes[scheme_name].get("name", "")).lower() == "x-reviewer-token"
+        for req in sec_reqs
+        for scheme_name in req
+    )
+    has_required_header = any(
+        p.get("in") == "header"
+        and str(p.get("name", "")).lower() == "x-reviewer-token"
+        and p.get("required") is True
+        for p in (decision_op.get("parameters") or [])
+    )
+    assert has_security_scheme or has_required_header, (
+        "Expected X-Reviewer-Token security scheme or required header on /v1/airlock/queue/{item_id}/decision"
+    )

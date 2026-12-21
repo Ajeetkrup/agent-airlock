@@ -351,16 +351,23 @@ class LlmRouter:
             if not isinstance(proposed_args, dict):
                 proposed_args = requested_args
             rationale = str(parsed.get("rationale") or f"Proposed by {provider}/{model}.")
+            confidence = (
+                ConfidenceMode.LOGPROBS
+                if self._has_non_empty_logprobs(provider, data)
+                else ConfidenceMode.DETERMINISTIC_FALLBACK
+            )
 
             return LlmProposal(
                 tool_name=proposed_tool,
                 args=proposed_args,
                 execution_mode=ExecutionMode.LIVE_LLM,
-                confidence_mode=ConfidenceMode.LOGPROBS,
+                confidence_mode=confidence,
                 provider=provider,
                 model=model,
                 rationale=scrub_secrets(rationale, api_key),
             )
+        except LlmRouterError:
+            raise
         except httpx.TimeoutException as exc:
             safe_msg = scrub_secrets(f"{type(exc).__name__}: {exc}", api_key)
             raise LlmTimeoutError(
@@ -371,6 +378,31 @@ class LlmRouter:
             raise LlmRouterError(
                 f"Upstream LLM transport error ({provider}): {safe_msg}"
             ) from None
+        except RuntimeError as exc:
+            safe_msg = scrub_secrets(f"{type(exc).__name__}: {exc}", api_key)
+            raise LlmRouterError(
+                f"Upstream LLM client runtime error ({provider}): {safe_msg}"
+            ) from None
+
+    @staticmethod
+    def _has_non_empty_logprobs(provider: str, data: dict[str, Any]) -> bool:
+        if provider == "openai":
+            choices = data.get("choices") or []
+            if choices and isinstance(choices[0], dict):
+                lp = choices[0].get("logprobs")
+                if isinstance(lp, dict):
+                    content = lp.get("content")
+                    return bool(content) if content is not None else bool(lp)
+                return bool(lp)
+        elif provider == "gemini":
+            candidates = data.get("candidates") or []
+            if candidates and isinstance(candidates[0], dict):
+                cand = candidates[0]
+                if cand.get("logprobsResult") or cand.get("logprobs"):
+                    return True
+                if cand.get("avgLogprobs") is not None:
+                    return True
+        return bool(data.get("logprobs"))
 
     @staticmethod
     def _extract_provider_text(provider: str, data: dict[str, Any]) -> str:

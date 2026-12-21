@@ -102,6 +102,7 @@ export interface PiiSpan {
   end: number;
   token: string;
   detector: string;
+  source?: "text" | "sql_query" | "pdf";
   score?: number;
   confidence?: number;
   suppressed?: boolean;
@@ -121,6 +122,7 @@ export interface PdfIngressArtifact {
 
 export interface IngressResponse {
   session_id: string;
+  session_tainted?: boolean;
   pack_id: PackId;
   tainted: boolean;
   escaped_literal_tokens: number;
@@ -219,6 +221,7 @@ export interface SimulateStageEvent {
 export interface SimulateResponse {
   traceparent: string;
   session_id?: string;
+  session_tainted?: boolean;
   pack_id: PackId;
   execution_mode: ExecutionMode;
   confidence_mode: ConfidenceMode;

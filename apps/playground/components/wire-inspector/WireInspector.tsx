@@ -42,8 +42,12 @@ interface WireInspectorProps {
   packId: PackId;
   pack: PackConfig | null;
   sessionId: string | null;
+  sessionTainted: boolean;
+  isRotatingSession?: boolean;
   byok: ByokConfig;
   onExecutionModeChange: (mode: ExecutionMode) => void;
+  onSessionTainted: (tainted: boolean) => void;
+  onRotateSession: () => void;
   onAuditMutated: () => void;
   onOpenApprovalQueue: () => void;
 }
@@ -244,8 +248,12 @@ export function WireInspector({
   packId,
   pack,
   sessionId,
+  sessionTainted,
+  isRotatingSession = false,
   byok,
   onExecutionModeChange,
+  onSessionTainted,
+  onRotateSession,
   onAuditMutated,
   onOpenApprovalQueue,
 }: WireInspectorProps) {
@@ -384,6 +392,9 @@ export function WireInspector({
       setResult(simResult);
       setLastSubmittedReq(req);
       onExecutionModeChange(simResult.execution_mode);
+      if (simResult.session_tainted === true) {
+        onSessionTainted(true);
+      }
       onAuditMutated();
       if (rotateKeyAfter) {
         setIdempotencyKey(generateUuidV4());
@@ -420,11 +431,12 @@ export function WireInspector({
     const activeKey = idempotencyKey.trim() || generateUuidV4();
     setIdempotencyKey(activeKey);
 
+    const effectiveTainted = sessionTainted || tainted;
     const includeSql = isSqlTool(toolName, pack) && sqlQuery.trim().length > 0;
     const payload: SimulateRequest = {
       pack_id: packId,
       text: inputText,
-      tainted,
+      tainted: effectiveTainted,
       tool_name: toolName || undefined,
       args: parsedArgs,
       ...(includeSql ? { sql_query: sqlQuery.trim() } : {}),
@@ -452,10 +464,14 @@ export function WireInspector({
     );
   };
 
-  const rawSegments = useMemo(
-    () => segmentRawInput(submittedRawText, result?.ingress.spans ?? []),
-    [submittedRawText, result],
-  );
+  const effectiveTainted = sessionTainted || tainted;
+
+  const rawSegments = useMemo(() => {
+    const textOnlySpans = (result?.ingress.spans ?? []).filter(
+      (span) => (span.source ?? "text") === "text",
+    );
+    return segmentRawInput(submittedRawText, textOnlySpans);
+  }, [submittedRawText, result]);
 
   const maskedParts = useMemo(
     () =>
@@ -547,24 +563,47 @@ export function WireInspector({
         {/* Editable Inputs Grid */}
         <div className="mt-4 grid grid-cols-1 lg:grid-cols-12 gap-4">
           <div className="lg:col-span-6 space-y-2">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <label
                 htmlFor="airlock-untrusted-input"
                 className="text-xs font-medium text-slate-700"
               >
                 Untrusted ingress text (document / prompt / payload)
               </label>
-              <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer select-none">
+              <label
+                className={`inline-flex items-center gap-1.5 text-xs text-slate-700 select-none ${
+                  sessionTainted ? "cursor-not-allowed" : "cursor-pointer"
+                }`}
+              >
                 <input
                   type="checkbox"
-                  checked={tainted}
+                  checked={effectiveTainted}
+                  disabled={sessionTainted}
                   onChange={(e) => updateDraft({ tainted: e.target.checked })}
-                  className="h-3.5 w-3.5 rounded border-slate-300 text-purple-700 focus:ring-blue-600"
+                  className="h-3.5 w-3.5 rounded border-slate-300 text-purple-700 disabled:opacity-70 focus:ring-blue-600"
                 />
                 <span>Mark context tainted</span>
-                {tainted && <StatusPill value="TAINTED_SOURCE" size="xs" />}
+                {effectiveTainted && <StatusPill value="TAINTED_SOURCE" size="xs" />}
               </label>
             </div>
+            {sessionTainted && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-purple-200 bg-purple-50/80 px-2.5 py-1.5 text-[11px] text-purple-900">
+                <span>
+                  Sticky session taint active — click Rotate Session to test trusted runs
+                </span>
+                <button
+                  type="button"
+                  onClick={onRotateSession}
+                  disabled={isRotatingSession}
+                  className="inline-flex items-center gap-1 rounded border border-purple-300 bg-white px-2 py-0.5 font-medium text-purple-900 hover:bg-purple-50 disabled:opacity-50 cursor-pointer shrink-0"
+                >
+                  <RefreshCw
+                    className={`h-3 w-3 ${isRotatingSession ? "animate-spin" : ""}`}
+                  />
+                  Rotate Session
+                </button>
+              </div>
+            )}
             <textarea
               id="airlock-untrusted-input"
               rows={5}
@@ -825,7 +864,7 @@ export function WireInspector({
               </h3>
             </div>
             {result ? (
-              result.ingress.tainted ? (
+              result.ingress.tainted || result.session_tainted ? (
                 <StatusPill value="TAINTED_SOURCE" size="xs" />
               ) : (
                 <span className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[10px] text-slate-600">
@@ -899,6 +938,11 @@ export function WireInspector({
                               {span.entity_type}
                             </span>
                             <DetectorBadge detector={span.detector} />
+                            {span.source === "sql_query" && (
+                              <span className="shrink-0 whitespace-nowrap rounded border border-amber-200 bg-amber-50 px-1 py-0.5 font-mono text-[9px] font-semibold text-amber-800">
+                                SQL
+                              </span>
+                            )}
                             {span.suppressed && (
                               <span className="shrink-0 whitespace-nowrap rounded border border-rose-200 bg-rose-50 px-1 py-0.5 font-mono text-[9px] text-rose-700">
                                 suppressed

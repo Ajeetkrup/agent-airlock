@@ -709,3 +709,231 @@ async def test_m4_l1_llm_router_gemini_header_model_validation_non_json_and_sem_
             f"Missing CORS header on LLM timeout response: {dict(timeout_resp.headers)}"
         )
         assert secret_key not in timeout_resp.text
+
+
+async def test_r2_m9_concurrent_pdf_timeout_recycles_without_collateral_503(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2-M9: Under Semaphore(2), Task 1 hanging/timing out recycles PDF pool while concurrent Task 2 & 3 succeed 200 OK."""
+    async with open_airlock_client(tmp_path, monkeypatch, enable_onnx_ner=False) as (
+        app,
+        client,
+        _db_path,
+    ):
+        session_id = await mint_session(client)
+        pdf_bytes = make_split_span_pdf()
+
+        # Warm up spawn worker first.
+        warm = await client.post(
+            "/v1/airlock/ingress",
+            files={"file": ("warm_m9.pdf", pdf_bytes, "application/pdf")},
+            data={"pack_id": "clinical", "page_index": "0", "tainted": "false"},
+            headers={"X-Airlock-Session": session_id},
+        )
+        assert warm.status_code == 200, warm.text
+
+        async def _hanging_task() -> str:
+            try:
+                await app.state.bulkheads.run_in_pdf_pool(_sleep_pdf_worker, 30.0, timeout=0.35)
+                return "UNEXPECTED_OK"
+            except TimeoutError:
+                return "TIMED_OUT"
+
+        async def _real_pdf_task(tag: str) -> int:
+            # Yield briefly so Task 1 enters the pool first and holds _pdf_exec_lock.
+            await asyncio.sleep(0.05)
+            resp = await client.post(
+                "/v1/airlock/ingress",
+                files={"file": (f"{tag}.pdf", pdf_bytes, "application/pdf")},
+                data={"pack_id": "clinical", "page_index": "0", "tainted": "false"},
+                headers={"X-Airlock-Session": session_id},
+            )
+            return resp.status_code
+
+        t1_res, t2_status, t3_status = await asyncio.gather(
+            _hanging_task(),
+            _real_pdf_task("concurrent_2"),
+            _real_pdf_task("concurrent_3"),
+        )
+        assert t1_res == "TIMED_OUT"
+        assert t2_status == 200, f"Collateral failure on concurrent PDF Task 2: HTTP {t2_status}"
+        assert t3_status == 200, f"Collateral failure on concurrent PDF Task 3: HTTP {t3_status}"
+
+
+async def test_r2_l3_live_llm_confidence_mode_and_closed_client_returns_502(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2-L3: LIVE_LLM without logprobs emits deterministic_fallback; closed injected client returns 502 (not 500)."""
+    bulkheads = BulkheadRuntime(pdf_max_workers=1, cpu_max_workers=1)
+    try:
+        router = LlmRouter(bulkheads=bulkheads, timeout_seconds=5.0)
+
+        # 1) OpenAI response WITHOUT logprobs -> deterministic_fallback.
+        async def _mock_openai_no_logprobs(*_args: Any, **_kwargs: Any) -> httpx.Response:
+            return httpx.Response(
+                status_code=200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "tool_name": "get_vendor_profile",
+                                        "args": {"vendor_id": "VEND-101"},
+                                        "rationale": "No logprobs supplied.",
+                                    }
+                                )
+                            },
+                            "logprobs": None,
+                        }
+                    ]
+                },
+            )
+
+        # 2) OpenAI response WITH non-empty logprobs -> logprobs.
+        async def _mock_openai_with_logprobs(*_args: Any, **_kwargs: Any) -> httpx.Response:
+            return httpx.Response(
+                status_code=200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "tool_name": "get_vendor_profile",
+                                        "args": {"vendor_id": "VEND-101"},
+                                        "rationale": "Logprobs present.",
+                                    }
+                                )
+                            },
+                            "logprobs": {"content": [{"token": "{", "logprob": -0.01}]},
+                        }
+                    ]
+                },
+            )
+
+        # 3) Gemini response WITHOUT logprobs -> deterministic_fallback.
+        async def _mock_gemini_no_logprobs(*_args: Any, **_kwargs: Any) -> httpx.Response:
+            return httpx.Response(
+                status_code=200,
+                json={
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": json.dumps(
+                                            {
+                                                "tool_name": "get_vendor_profile",
+                                                "args": {"vendor_id": "VEND-101"},
+                                                "rationale": "Gemini no logprobs.",
+                                            }
+                                        )
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+            )
+
+        with monkeypatch.context() as mp:
+            mp.setattr(httpx.AsyncClient, "post", _mock_openai_no_logprobs)
+            t1, t2, t3 = (
+                BYOK_LLM_KEY.set("sk-l3-test-key-0001"),
+                BYOK_LLM_PROVIDER.set("openai"),
+                BYOK_LLM_MODEL.set("gpt-4o-mini"),
+            )
+            try:
+                p1 = await router.propose_action(
+                    pack_id="fintech",
+                    masked_text="Lookup VEND-101.",
+                    requested_tool="get_vendor_profile",
+                    requested_args={"vendor_id": "VEND-101"},
+                )
+                assert p1.execution_mode == ExecutionMode.LIVE_LLM
+                assert p1.confidence_mode == ConfidenceMode.DETERMINISTIC_FALLBACK
+            finally:
+                BYOK_LLM_MODEL.reset(t3)
+                BYOK_LLM_PROVIDER.reset(t2)
+                BYOK_LLM_KEY.reset(t1)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(httpx.AsyncClient, "post", _mock_openai_with_logprobs)
+            t1, t2, t3 = (
+                BYOK_LLM_KEY.set("sk-l3-test-key-0002"),
+                BYOK_LLM_PROVIDER.set("openai"),
+                BYOK_LLM_MODEL.set("gpt-4o-mini"),
+            )
+            try:
+                p2 = await router.propose_action(
+                    pack_id="fintech",
+                    masked_text="Lookup VEND-101.",
+                    requested_tool="get_vendor_profile",
+                    requested_args={"vendor_id": "VEND-101"},
+                )
+                assert p2.execution_mode == ExecutionMode.LIVE_LLM
+                assert p2.confidence_mode == ConfidenceMode.LOGPROBS
+            finally:
+                BYOK_LLM_MODEL.reset(t3)
+                BYOK_LLM_PROVIDER.reset(t2)
+                BYOK_LLM_KEY.reset(t1)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(httpx.AsyncClient, "post", _mock_gemini_no_logprobs)
+            t1, t2, t3 = (
+                BYOK_LLM_KEY.set("AIzaSyTestL3Key0003"),
+                BYOK_LLM_PROVIDER.set("gemini"),
+                BYOK_LLM_MODEL.set("gemini-2.0-flash"),
+            )
+            try:
+                p3 = await router.propose_action(
+                    pack_id="fintech",
+                    masked_text="Lookup VEND-101.",
+                    requested_tool="get_vendor_profile",
+                    requested_args={"vendor_id": "VEND-101"},
+                )
+                assert p3.execution_mode == ExecutionMode.LIVE_LLM
+                assert p3.confidence_mode == ConfidenceMode.DETERMINISTIC_FALLBACK
+            finally:
+                BYOK_LLM_MODEL.reset(t3)
+                BYOK_LLM_PROVIDER.reset(t2)
+                BYOK_LLM_KEY.reset(t1)
+    finally:
+        await bulkheads.shutdown()
+
+    # 4) Closed injected httpx.AsyncClient returns HTTP 502 (wrapped LlmRouterError, NOT 500).
+    async with open_airlock_client(tmp_path, monkeypatch, enable_onnx_ner=False) as (
+        app,
+        client,
+        _db_path,
+    ):
+        session_id = await mint_session(client)
+        closed_client = httpx.AsyncClient()
+        await closed_client.aclose()
+        app.state.llm_router._client = closed_client
+        app.state.llm_router._owns_client = False
+
+        secret = "sk-closed-client-secret-999999"
+        resp = await client.post(
+            "/v1/airlock/simulate",
+            json={
+                "pack_id": "fintech",
+                "text": "Lookup VEND-101.",
+                "tainted": False,
+                "tool_name": "get_vendor_profile",
+                "args": {"vendor_id": "VEND-101"},
+            },
+            headers={
+                "X-Airlock-Session": session_id,
+                "X-LLM-Key": secret,
+                "X-LLM-Provider": "openai",
+                "X-LLM-Model": "gpt-4o-mini",
+            },
+        )
+        assert resp.status_code == 502, (
+            f"Expected 502 on closed httpx.AsyncClient, got {resp.status_code}: {resp.text}"
+        )
+        assert secret not in resp.text

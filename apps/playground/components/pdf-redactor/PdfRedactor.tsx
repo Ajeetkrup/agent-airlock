@@ -31,6 +31,8 @@ interface PdfRedactorProps {
   packId: PackId;
   pack: PackConfig | null;
   sessionId: string | null;
+  onSessionTainted: (tainted: boolean) => void;
+  onAuditMutated: () => void;
 }
 
 type ActiveSource =
@@ -52,7 +54,13 @@ function getSpanBboxes(span: PiiSpan): number[][] {
   return [];
 }
 
-export function PdfRedactor({ packId, pack, sessionId }: PdfRedactorProps) {
+export function PdfRedactor({
+  packId,
+  pack,
+  sessionId,
+  onSessionTainted,
+  onAuditMutated,
+}: PdfRedactorProps) {
   const [tainted, setTainted] = useState<boolean>(true);
   const [pageIndex, setPageIndex] = useState<number>(0);
   const [spanFilterMode, setSpanFilterMode] = useState<"current_page" | "all_pages">(
@@ -95,6 +103,10 @@ export function PdfRedactor({ packId, pack, sessionId }: PdfRedactorProps) {
         if (res.pdf) {
           setPageIndex(res.pdf.rendered_page_index);
         }
+        if (res.session_tainted === true) {
+          onSessionTainted(true);
+        }
+        onAuditMutated();
       } catch (err) {
         setResult(null);
         setPdfCacheId(null);
@@ -103,7 +115,7 @@ export function PdfRedactor({ packId, pack, sessionId }: PdfRedactorProps) {
         setIsLoading(false);
       }
     },
-    [packId, sessionId, tainted],
+    [packId, sessionId, tainted, onSessionTainted, onAuditMutated],
   );
 
   const submitFile = useCallback(
@@ -129,6 +141,10 @@ export function PdfRedactor({ packId, pack, sessionId }: PdfRedactorProps) {
         if (res.pdf) {
           setPageIndex(res.pdf.rendered_page_index);
         }
+        if (res.session_tainted === true) {
+          onSessionTainted(true);
+        }
+        onAuditMutated();
       } catch (err) {
         setResult(null);
         setPdfCacheId(null);
@@ -137,7 +153,7 @@ export function PdfRedactor({ packId, pack, sessionId }: PdfRedactorProps) {
         setIsLoading(false);
       }
     },
-    [packId, sessionId, tainted],
+    [packId, sessionId, tainted, onSessionTainted, onAuditMutated],
   );
 
   const handlePageSelect = async (nextPage: number) => {
@@ -154,7 +170,6 @@ export function PdfRedactor({ packId, pack, sessionId }: PdfRedactorProps) {
             pdf_cache_id: pdfCacheId,
             page_index: nextPage,
             render_only: true,
-            tainted,
           },
           sessionId,
         );
@@ -171,11 +186,23 @@ export function PdfRedactor({ packId, pack, sessionId }: PdfRedactorProps) {
         if (res.pdf) {
           setPageIndex(res.pdf.rendered_page_index);
         }
+        if (res.session_tainted === true) {
+          onSessionTainted(true);
+        }
         setIsLoading(false);
         return;
-      } catch {
-        // Cache miss or eviction: fall back cleanly to full source re-submission
-        setPdfCacheId(null);
+      } catch (err) {
+        const apiErr = toAirlockApiError(err);
+        if (apiErr.status === 404 && apiErr.code === "PDF_CACHE_MISS") {
+          setPdfCacheId(null);
+        } else {
+          setError(apiErr);
+          if (result?.pdf) {
+            setPageIndex(result.pdf.rendered_page_index);
+          }
+          setIsLoading(false);
+          return;
+        }
       }
     }
 

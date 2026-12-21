@@ -19,11 +19,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": {
-                    "type": "string"
-                  },
-                  "type": "object",
-                  "title": "Response Health Health Get"
+                  "$ref": "#/components/schemas/HealthResponse"
                 }
               }
             }
@@ -43,7 +39,19 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/ReadyResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service Unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadyResponse"
+                }
               }
             }
           }
@@ -283,6 +291,9 @@
                   "tainted": {
                     "type": "boolean",
                     "default": true
+                  },
+                  "session_id": {
+                    "type": "string"
                   },
                   "pdf_preset": {
                     "type": "string"
@@ -595,6 +606,11 @@
         ],
         "summary": "Decide Queue Item",
         "operationId": "decide_queue_item_v1_airlock_queue__item_id__decision_post",
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
         "parameters": [
           {
             "name": "item_id",
@@ -603,22 +619,6 @@
             "schema": {
               "type": "string",
               "title": "Item Id"
-            }
-          },
-          {
-            "name": "X-Reviewer-Token",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-Reviewer-Token"
             }
           }
         ],
@@ -939,6 +939,18 @@
         "type": "object",
         "title": "HTTPValidationError"
       },
+      "HealthResponse": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "const": "ok",
+            "title": "Status",
+            "default": "ok"
+          }
+        },
+        "type": "object",
+        "title": "HealthResponse"
+      },
       "IngressResponse": {
         "properties": {
           "session_id": {
@@ -952,6 +964,11 @@
           "tainted": {
             "type": "boolean",
             "title": "Tainted"
+          },
+          "session_tainted": {
+            "type": "boolean",
+            "title": "Session Tainted",
+            "default": false
           },
           "escaped_literal_tokens": {
             "type": "integer",
@@ -1225,6 +1242,16 @@
             "title": "Suppressed",
             "default": false
           },
+          "source": {
+            "type": "string",
+            "enum": [
+              "text",
+              "sql_query",
+              "pdf"
+            ],
+            "title": "Source",
+            "default": "text"
+          },
           "page_index": {
             "anyOf": [
               {
@@ -1365,6 +1392,67 @@
           "items"
         ],
         "title": "QueueListResponse"
+      },
+      "ReadyResponse": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "ready",
+              "not_ready"
+            ],
+            "title": "Status"
+          },
+          "db": {
+            "type": "string",
+            "title": "Db"
+          },
+          "dialect": {
+            "type": "string",
+            "title": "Dialect"
+          },
+          "onnx_ner": {
+            "type": "string",
+            "title": "Onnx Ner"
+          },
+          "pdf_pool": {
+            "type": "string",
+            "title": "Pdf Pool"
+          },
+          "cpu_pool": {
+            "type": "string",
+            "title": "Cpu Pool"
+          },
+          "enabled_modules": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Enabled Modules"
+          },
+          "detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detail"
+          }
+        },
+        "type": "object",
+        "required": [
+          "status",
+          "db",
+          "dialect",
+          "onnx_ner",
+          "pdf_pool",
+          "cpu_pool",
+          "enabled_modules"
+        ],
+        "title": "ReadyResponse"
       },
       "ReplayRequest": {
         "properties": {
@@ -1612,6 +1700,11 @@
           "pack_id": {
             "type": "string",
             "title": "Pack Id"
+          },
+          "session_tainted": {
+            "type": "boolean",
+            "title": "Session Tainted",
+            "default": false
           },
           "execution_mode": {
             "type": "string",
@@ -1880,6 +1973,13 @@
           "created_at"
         ],
         "title": "WriteQueueItemOut"
+      }
+    },
+    "securitySchemes": {
+      "APIKeyHeader": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Reviewer-Token"
       }
     }
   }

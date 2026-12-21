@@ -237,6 +237,60 @@ def make_oversized_mediabox_hidden_by_cropbox_pdf() -> bytes:
         doc.close()
 
 
+def make_benign_pdf_with_js_and_launch_urls() -> bytes:
+    """Create a benign PDF with /Title (Senior React/JS Engineer Resume) and benign /js/ & /launch/ URLs (R2-M3)."""
+    doc = pymupdf.open()
+    try:
+        doc.set_metadata({"title": "Senior React/JS Engineer Resume"})
+        page = doc.new_page(width=612, height=792)
+        page.insert_text(
+            (72, 72),
+            "Candidate Dr. Elena Vance - Senior React/JS Engineer Resume and Architecture Links.",
+            fontname="helv",
+            fontsize=11,
+        )
+        page.insert_link(
+            {
+                "kind": pymupdf.LINK_URI,
+                "from": pymupdf.Rect(72, 100, 320, 120),
+                "uri": "https://nextjs.org/docs/js/routing",
+            }
+        )
+        page.insert_link(
+            {
+                "kind": pymupdf.LINK_URI,
+                "from": pymupdf.Rect(72, 130, 320, 150),
+                "uri": "https://acme.example.com/launch/2026",
+            }
+        )
+        return doc.tobytes()
+    finally:
+        doc.close()
+
+
+def make_pdf_with_javascript_uri_link() -> bytes:
+    """Create a malicious PDF containing a Link annotation with /URI (javascript:app.alert(1)) (R2-M3)."""
+    doc = pymupdf.open()
+    try:
+        page = doc.new_page(width=612, height=792)
+        page.insert_text(
+            (72, 72),
+            "Clinical compliance addendum containing a dangerous javascript URI hyperlink.",
+            fontname="helv",
+            fontsize=11,
+        )
+        page.insert_link(
+            {
+                "kind": pymupdf.LINK_URI,
+                "from": pymupdf.Rect(72, 100, 320, 120),
+                "uri": "javascript:app.alert(1)",
+            }
+        )
+        return doc.tobytes()
+    finally:
+        doc.close()
+
+
 @asynccontextmanager
 async def open_airlock_client(
     tmp_path: Path,

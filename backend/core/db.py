@@ -113,31 +113,123 @@ def build_schema_sql(dialect: Dialect) -> list[str]:
     ]
 
 
-def adapt_placeholders(sql: str, dialect: Dialect) -> str:
-    """Translate SQLite ``?`` placeholders to Postgres ``%s`` and escape literal ``%`` -> ``%%``."""
+def _contains_sql_placeholder(sql: str) -> bool:
+    """Return True if ``sql`` has any ``?`` outside string literals and SQL comments."""
+    in_single_quote = False
+    in_line_comment = False
+    in_block_comment = False
+    i = 0
+    length = len(sql)
+    while i < length:
+        ch = sql[i]
+        nxt = sql[i + 1] if i + 1 < length else ""
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+            i += 1
+            continue
+        if in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                i += 2
+                continue
+            i += 1
+            continue
+        if in_single_quote:
+            if ch == "'":
+                if nxt == "'":
+                    i += 2
+                    continue
+                in_single_quote = False
+            i += 1
+            continue
+        if ch == "-" and nxt == "-":
+            in_line_comment = True
+            i += 2
+            continue
+        if ch == "/" and nxt == "*":
+            in_block_comment = True
+            i += 2
+            continue
+        if ch == "'":
+            in_single_quote = True
+            i += 1
+            continue
+        if ch == "?":
+            return True
+        i += 1
+    return False
+
+
+def adapt_placeholders(sql: str, dialect: Dialect, *, has_params: bool = True) -> str:
+    """Translate SQLite ``?`` placeholders to Postgres ``%s`` and escape ``%`` when parameterized.
+
+    Properly skips single-quoted literals (``'...'``), single-line comments (``-- ...``),
+    and block comments (``/* ... */``) so apostrophes or ``?`` inside comments never
+    corrupt quote tracking or placeholder substitution.
+    """
     if dialect == "sqlite":
         return sql
     if dialect != "postgres":
         raise ValueError(f"Unsupported SQL dialect: {dialect!r}")
 
+    escape_percent = has_params or _contains_sql_placeholder(sql)
     out: list[str] = []
     in_single_quote = False
+    in_line_comment = False
+    in_block_comment = False
     i = 0
     length = len(sql)
     while i < length:
         ch = sql[i]
-        if ch == "'":
-            out.append(ch)
-            if in_single_quote and i + 1 < length and sql[i + 1] == "'":
-                out.append("'")
-                i += 2
-                continue
-            in_single_quote = not in_single_quote
+        nxt = sql[i + 1] if i + 1 < length else ""
+        if in_line_comment:
+            out.append("%%" if (ch == "%" and escape_percent) else ch)
+            if ch == "\n":
+                in_line_comment = False
             i += 1
             continue
-        if ch == "%":
+        if in_block_comment:
+            if ch == "*" and nxt == "/":
+                out.append("*/")
+                in_block_comment = False
+                i += 2
+                continue
+            out.append("%%" if (ch == "%" and escape_percent) else ch)
+            i += 1
+            continue
+        if in_single_quote:
+            if ch == "'":
+                out.append("'")
+                if nxt == "'":
+                    out.append("'")
+                    i += 2
+                    continue
+                in_single_quote = False
+                i += 1
+                continue
+            out.append("%%" if (ch == "%" and escape_percent) else ch)
+            i += 1
+            continue
+
+        if ch == "-" and nxt == "-":
+            out.append("--")
+            in_line_comment = True
+            i += 2
+            continue
+        if ch == "/" and nxt == "*":
+            out.append("/*")
+            in_block_comment = True
+            i += 2
+            continue
+        if ch == "'":
+            out.append("'")
+            in_single_quote = True
+            i += 1
+            continue
+        if ch == "%" and escape_percent:
             out.append("%%")
-        elif ch == "?" and not in_single_quote:
+        elif ch == "?":
             out.append("%s")
         else:
             out.append(ch)
@@ -275,8 +367,8 @@ class Database:
             raise RuntimeError("Postgres connection pool is not initialized")
         return self._pg_pool
 
-    def _sql(self, query: str) -> str:
-        return adapt_placeholders(query, self.dialect)
+    def _sql(self, query: str, *, has_params: bool = True) -> str:
+        return adapt_placeholders(query, self.dialect, has_params=has_params)
 
     async def ping(self) -> bool:
         if not self.is_initialized:
@@ -339,26 +431,26 @@ class Database:
     async def _fetchone(
         self, conn: Any, sql: str, params: tuple[Any, ...] = ()
     ) -> dict[str, Any] | None:
-        adapted = self._sql(sql)
+        adapted = self._sql(sql, has_params=bool(params))
         if self.dialect == "sqlite":
             async with conn.execute(adapted, params) as cur:
                 row = await cur.fetchone()
                 return dict(row) if row is not None else None
         async with conn.cursor() as cur:
-            await cur.execute(adapted, params)
+            await cur.execute(adapted, params if params else None)
             row = await cur.fetchone()
             return dict(row) if row is not None else None
 
     async def _fetchall(
         self, conn: Any, sql: str, params: tuple[Any, ...] = ()
     ) -> list[dict[str, Any]]:
-        adapted = self._sql(sql)
+        adapted = self._sql(sql, has_params=bool(params))
         if self.dialect == "sqlite":
             async with conn.execute(adapted, params) as cur:
                 rows = await cur.fetchall()
                 return [dict(r) for r in rows]
         async with conn.cursor() as cur:
-            await cur.execute(adapted, params)
+            await cur.execute(adapted, params if params else None)
             rows = await cur.fetchall()
             return [dict(r) for r in rows]
 
@@ -682,14 +774,14 @@ class Database:
             ORDER BY seq ASC
         """
         expected_prev = GENESIS_HASH
-        expected_seq: int | None = None
+        expected_seq = 1
         checked = 0
 
         def _check_batch(rows: list[dict[str, Any]]) -> VerifyChainResult | None:
             nonlocal expected_prev, expected_seq, checked
             for row in rows:
                 seq = int(row["seq"])
-                if expected_seq is not None and seq != expected_seq:
+                if seq != expected_seq:
                     return VerifyChainResult(
                         valid=False,
                         checked_rows=checked,

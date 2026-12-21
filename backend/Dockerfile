@@ -12,7 +12,7 @@ RUN apt-get update \
     && chown root:root /app /models/ner \
     && chmod 755 /app /models/ner \
     && chown airlock:airlock /data \
-    && chmod 755 /data
+    && chmod 1777 /data
 
 WORKDIR /app
 
@@ -22,6 +22,7 @@ RUN uv sync --frozen --no-dev --no-install-project \
 
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED="1" \
+    PYTHONDONTWRITEBYTECODE="1" \
     SQLITE_PATH="/data/airlock.db" \
     ENABLE_ONNX_NER="true" \
     ONNX_MODEL_DIR="/models/ner"

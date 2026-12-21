@@ -2,18 +2,21 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import re
 import threading
+import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
 
 from core.bulkheads import BulkheadRuntime, PdfPoolUnavailableError
 from core.pii_vault import PiiVaultProtocol
-from modules.airlock.pii_detector import DetectedEntity, HybridPiiDetector
+from modules.airlock.pii_detector import (
+    HybridPiiDetector,
+    align_escaped_entities_to_raw,
+)
 
-_LITERAL_TOKEN_RE = re.compile(r"<([A-Z0-9_]+_[0-9a-fA-F]{4,32})>")
 _MAX_CACHED_PDF_DOCS = 16
+_MAX_CACHED_PDF_BYTES = 32 * 1024 * 1024  # 32 MiB hard cap (R2-M4)
 
 
 class PdfIngressError(Exception):
@@ -29,6 +32,8 @@ class PdfIngressError(Exception):
 @dataclass(slots=True)
 class _CachedPdfDoc:
     pdf_bytes: bytes
+    byte_size: int
+    expires_at: float
     page_count: int
     masked_text: str
     escaped_literal_tokens: int
@@ -41,35 +46,121 @@ class _CachedPdfDoc:
 
 
 class _PdfIngressCache:
-    """Bounded in-memory LRU cache (max_docs=16) scoped by (session_id, pdf_cache_id)."""
+    """Bounded in-memory LRU cache scoped by (session_id, pack_id, pdf_cache_id) with byte & TTL caps."""
 
-    def __init__(self, max_docs: int = _MAX_CACHED_PDF_DOCS) -> None:
+    def __init__(
+        self,
+        max_docs: int = _MAX_CACHED_PDF_DOCS,
+        max_total_bytes: int = _MAX_CACHED_PDF_BYTES,
+    ) -> None:
         self._max_docs = max(1, max_docs)
+        self._max_total_bytes = max(1, max_total_bytes)
         self._lock = threading.Lock()
-        self._entries: OrderedDict[tuple[str, str], _CachedPdfDoc] = OrderedDict()
+        self._entries: OrderedDict[tuple[str, str, str], _CachedPdfDoc] = OrderedDict()
+        self._total_bytes: int = 0
 
-    def put(self, session_id: str, pdf_cache_id: str, doc: _CachedPdfDoc) -> None:
-        key = (session_id, pdf_cache_id)
+    def _prune_expired_locked(self, now: float) -> None:
+        expired_keys = [
+            key for key, entry in self._entries.items() if now >= entry.expires_at
+        ]
+        for key in expired_keys:
+            removed = self._entries.pop(key, None)
+            if removed is not None:
+                self._total_bytes = max(0, self._total_bytes - removed.byte_size)
+
+    def put(
+        self,
+        session_id: str,
+        pack_id: str,
+        pdf_cache_id: str,
+        doc: _CachedPdfDoc,
+    ) -> bool:
+        if doc.byte_size > self._max_total_bytes:
+            return False
+        key = (session_id, pack_id, pdf_cache_id)
+        now = time.monotonic()
         with self._lock:
+            self._prune_expired_locked(now)
+            existing = self._entries.pop(key, None)
+            if existing is not None:
+                self._total_bytes = max(0, self._total_bytes - existing.byte_size)
+
             self._entries[key] = doc
             self._entries.move_to_end(key)
-            while len(self._entries) > self._max_docs:
-                self._entries.popitem(last=False)
+            self._total_bytes += doc.byte_size
 
-    def get(self, session_id: str, pdf_cache_id: str) -> _CachedPdfDoc | None:
-        key = (session_id, pdf_cache_id)
+            while (
+                len(self._entries) > self._max_docs
+                or self._total_bytes > self._max_total_bytes
+            ):
+                _, evicted = self._entries.popitem(last=False)
+                self._total_bytes = max(0, self._total_bytes - evicted.byte_size)
+            return True
+
+    def get(
+        self,
+        session_id: str,
+        pack_id: str,
+        pdf_cache_id: str,
+        *,
+        vault: PiiVaultProtocol | None = None,
+    ) -> _CachedPdfDoc | None:
+        if vault is not None and not vault.has_session(session_id):
+            self.evict_session(session_id)
+            return None
+
+        key = (session_id, pack_id, pdf_cache_id)
+        now = time.monotonic()
         with self._lock:
+            self._prune_expired_locked(now)
             entry = self._entries.get(key)
-            if entry is not None:
-                self._entries.move_to_end(key)
+            if entry is None:
+                return None
+            if now >= entry.expires_at:
+                removed = self._entries.pop(key, None)
+                if removed is not None:
+                    self._total_bytes = max(0, self._total_bytes - removed.byte_size)
+                return None
+            self._entries.move_to_end(key)
             return entry
+
+    def evict_session(self, session_id: str) -> int:
+        """Immediately purge all cached raw PDFs belonging to session_id from RAM."""
+        if not session_id:
+            return 0
+        with self._lock:
+            matching = [key for key in self._entries if key[0] == session_id]
+            for key in matching:
+                removed = self._entries.pop(key, None)
+                if removed is not None:
+                    self._total_bytes = max(0, self._total_bytes - removed.byte_size)
+            return len(matching)
 
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
+            self._total_bytes = 0
+
+    def stats(self) -> tuple[int, int]:
+        with self._lock:
+            self._prune_expired_locked(time.monotonic())
+            return len(self._entries), self._total_bytes
 
 
-_PDF_CACHE = _PdfIngressCache(max_docs=_MAX_CACHED_PDF_DOCS)
+_PDF_CACHE = _PdfIngressCache(
+    max_docs=_MAX_CACHED_PDF_DOCS,
+    max_total_bytes=_MAX_CACHED_PDF_BYTES,
+)
+
+
+def evict_cached_pdfs_for_session(session_id: str) -> int:
+    """Vault eviction callback purging cached raw PDF bytes when a session expires or rotates."""
+    return _PDF_CACHE.evict_session(session_id)
+
+
+def clear_pdf_cache() -> None:
+    """Clear all cached PDF entries (intended for shutdown / deterministic testing)."""
+    _PDF_CACHE.clear()
 
 
 def _map_worker_value_error(exc: ValueError) -> PdfIngressError:
@@ -91,55 +182,6 @@ def _map_worker_value_error(exc: ValueError) -> PdfIngressError:
     if msg.startswith("PDF_INVALID:"):
         return PdfIngressError(422, "PDF_INVALID", msg)
     return PdfIngressError(422, "PDF_PROCESSING_ERROR", msg)
-
-
-def _align_escaped_entities_to_raw(
-    raw_line: str,
-    entities: list[DetectedEntity],
-) -> list[DetectedEntity]:
-    """Map entity offsets from escaped_line back to original raw_line coordinates."""
-    if not entities:
-        return []
-
-    matches = list(_LITERAL_TOKEN_RE.finditer(raw_line))
-    if not matches:
-        return entities
-
-    esc_to_raw: list[int] = []
-    raw_cursor = 0
-    for m in matches:
-        for idx in range(raw_cursor, m.start()):
-            esc_to_raw.append(idx)
-        replacement = f"[ESCAPED_TOKEN:{m.group(1)}]"
-        for _ in replacement:
-            esc_to_raw.append(m.start())
-        raw_cursor = m.end()
-    for idx in range(raw_cursor, len(raw_line)):
-        esc_to_raw.append(idx)
-    esc_to_raw.append(len(raw_line))
-
-    aligned: list[DetectedEntity] = []
-    max_esc_idx = len(esc_to_raw) - 1
-    for ent in entities:
-        s_idx = min(max(0, ent.start), max_esc_idx)
-        e_idx = min(max(s_idx, ent.end), max_esc_idx)
-        raw_start = esc_to_raw[s_idx]
-        raw_end = esc_to_raw[e_idx]
-        if raw_end <= raw_start:
-            raw_end = min(len(raw_line), raw_start + max(1, len(ent.text)))
-        aligned.append(
-            DetectedEntity(
-                entity_type=ent.entity_type,
-                start=raw_start,
-                end=raw_end,
-                text=ent.text,
-                detector=ent.detector,
-                confidence=ent.confidence,
-                token=ent.token,
-                suppressed=ent.suppressed,
-            )
-        )
-    return aligned
 
 
 def _mask_extracted_pdf_pages(
@@ -176,7 +218,7 @@ def _mask_extracted_pdf_pages(
             total_escaped += mask_res.escaped_literal_tokens
             masked_lines.append(mask_res.masked_text)
 
-            aligned_entities = _align_escaped_entities_to_raw(raw_line, mask_res.entities)
+            aligned_entities = align_escaped_entities_to_raw(raw_line, mask_res.entities)
             for ent, aligned in zip(mask_res.entities, aligned_entities, strict=True):
                 ent_bboxes = detector.map_spans_to_bboxes(line_spans, [aligned])
                 for b in ent_bboxes:
@@ -188,12 +230,13 @@ def _mask_extracted_pdf_pages(
                 spans_out.append(
                     {
                         "entity_type": ent.entity_type,
-                        "start": global_offset + ent.start,
-                        "end": global_offset + ent.end,
+                        "start": global_offset + aligned.start,
+                        "end": global_offset + aligned.end,
                         "token": ent.token or "",
                         "detector": ent.detector,
                         "score": round(float(ent.confidence), 4),
                         "suppressed": ent.suppressed,
+                        "source": "pdf",
                         "page_index": p_idx,
                         "bboxes": ent_bboxes,
                     }
@@ -218,12 +261,14 @@ def _mask_extracted_pdf_pages(
 async def render_cached_pdf_page(
     *,
     session_id: str,
+    pack_id: str,
     pdf_cache_id: str,
     page_index: int,
     bulkheads: BulkheadRuntime,
+    vault: PiiVaultProtocol | None = None,
 ) -> dict[str, Any] | None:
     """Fast page-turn path: render ONLY Step 3 single-page black-box PNG from bounded LRU cache."""
-    entry = _PDF_CACHE.get(session_id, pdf_cache_id)
+    entry = _PDF_CACHE.get(session_id, pack_id, pdf_cache_id, vault=vault)
     if entry is None:
         return None
 
@@ -261,6 +306,7 @@ async def render_cached_pdf_page(
         "detectors_active": entry.detectors_active,
         "pdf_cache_id": pdf_cache_id,
         "cached_render": True,
+        "tainted": entry.tainted,
         "pdf": {
             "page_count": entry.page_count,
             "rendered_page_index": page_index,
@@ -340,11 +386,26 @@ async def process_pdf_ingress(
         suppressed_types,
     )
 
+    # Bind cache TTL strictly to the live vault session's remaining TTL (R2-M4).
+    remaining_ttl = (
+        vault.session_remaining_ttl(session_id)
+        if hasattr(vault, "session_remaining_ttl")
+        else None
+    )
+    ttl_seconds = (
+        float(remaining_ttl)
+        if remaining_ttl is not None and remaining_ttl > 0
+        else float(getattr(vault, "ttl_seconds", 900))
+    )
+
     _PDF_CACHE.put(
         session_id,
+        pack_id,
         pdf_cache_id,
         _CachedPdfDoc(
             pdf_bytes=resolved_bytes,
+            byte_size=len(resolved_bytes),
+            expires_at=time.monotonic() + ttl_seconds,
             page_count=page_count,
             masked_text=masked_info["masked_text"],
             escaped_literal_tokens=masked_info["escaped_literal_tokens"],
@@ -384,6 +445,7 @@ async def process_pdf_ingress(
         "detectors_active": masked_info["detectors_active"],
         "pdf_cache_id": pdf_cache_id,
         "cached_render": False,
+        "tainted": tainted,
         "pdf": {
             "page_count": page_count,
             "rendered_page_index": page_index,

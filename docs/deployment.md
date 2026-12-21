@@ -60,7 +60,7 @@ Test-Path .\out\index.html
 
 ## 2. Docker Backend Deployment (`backend/Dockerfile`)
 
-The backend container (`backend/Dockerfile`) keeps `/app` and `/models/ner` owned by `root:root` (read-only at runtime), runs as non-root `USER airlock` (UID `10001`) with write permission strictly limited to `/data`, uses `uv sync --frozen --no-dev --no-install-project`, bakes the pinned-revision SHA-256 verified INT8 ONNX NER weights into `/models/ner`, and serves uvicorn with `--workers 1` so the RAM-only `PII Vault` and isolated `PDF Pool` remain coherent inside one process.
+The backend container (`backend/Dockerfile`) keeps `/app` and `/models/ner` owned by `root:root` (read-only at runtime) with `PYTHONDONTWRITEBYTECODE=1`, runs as non-root `USER airlock` (UID `10001`) with write permission strictly limited to `/data` (`chmod 1777 /data` sticky bit so both UID `10001` and arbitrary platform UIDs like Hugging Face Spaces UID `1000` work without an entrypoint wrapper), uses `uv sync --frozen --no-dev --no-install-project`, bakes the pinned-revision SHA-256 verified INT8 ONNX NER weights into `/models/ner`, and serves uvicorn directly as PID 1 with `--workers 1` so the RAM-only `PII Vault` and isolated `PDF Pool` remain coherent inside one process.
 
 ### Build & 1 GB RAM Smoke-Test Locally
 
@@ -100,7 +100,8 @@ Hugging Face Docker Spaces offers 2 vCPU and 16 GB RAM on the free CPU Basic tie
    - Variable `TRUSTED_PROXY_HEADER`: `X-Forwarded-For`
    - Variable `TRUSTED_PROXY_HOPS`: `1`
    - Optional Secret `DATABASE_URL`: Neon PostgreSQL URL if you want persistence across Space rebuilds (otherwise `/data/airlock.db` uses SQLite WAL on container storage).
-5. Verify `https://<user>-<space>.hf.space/ready` returns HTTP `200` with `"onnx_ner": "loaded"`.
+5. **Arbitrary UID compatibility:** Hugging Face Docker Spaces overrides the container UID to `1000` at runtime. Because `backend/Dockerfile` sets `chmod 1777 /data` (sticky world-writable) and `PYTHONDONTWRITEBYTECODE=1` while keeping `/app` and `/models/ner` world-readable (`a+rX`), UID `1000` can write `/data/airlock.db` (`WAL`/`SHM`) directly with PID 1 `uvicorn --workers 1` and zero entrypoint wrapper.
+6. Verify `https://<user>-<space>.hf.space/ready` returns HTTP `200` with `"onnx_ner": "loaded"`.
 
 ---
 
@@ -168,7 +169,7 @@ Fly.io runs Docker containers on Firecracker microVMs with attached persistent v
    fly secrets set REVIEWER_TOKEN="<strong-secret>" ALLOWED_ORIGINS="https://<your-frontend-domain>" TRUSTED_PROXY_HEADER="Fly-Client-IP"
    fly deploy
    ```
-   Ensure the mounted volume grants ownership to UID/GID `10001` (or set `DATABASE_URL` to Neon Postgres if running stateless).
+   > **Mounted volume permissions vs. Neon Postgres:** Newly created Fly.io volumes default to `root:root` (`0755`), which is not writable by non-root `USER airlock` (UID `10001`). Either initialize the mounted volume ownership once (`chown 10001:10001 /data` or `chmod 1777 /data` via a one-off admin command), or omit `[mounts]` and set `DATABASE_URL` to a free-tier Neon PostgreSQL database for zero-volume stateless operation.
 
 ---
 
@@ -179,8 +180,8 @@ Railway deploys directly from `backend/Dockerfile` with `>= 1 GB` RAM containers
 1. Create a new Railway service connected to the repository and set **Root Directory** to `backend`.
 2. Railway automatically detects `backend/Dockerfile` and `backend/.dockerignore`.
 3. Configure service resources to at least **1 GB RAM** and attach either:
-   - A Railway PostgreSQL plugin (`DATABASE_URL=postgresql://...`), or
-   - A persistent Volume mounted at `/data` (using `SQLITE_PATH=/data/airlock.db`).
+   - A Railway PostgreSQL plugin or Neon PostgreSQL (`DATABASE_URL=postgresql://...`) — **recommended** because it avoids container volume UID configuration completely, or
+   - A persistent Volume mounted at `/data` (using `SQLITE_PATH=/data/airlock.db`; note Railway mounts empty volumes as `root:root` unless configured, so ensure `/data` is owned by UID `10001` or `chmod 1777` if using SQLite WAL on a Railway volume).
 4. Add service variables:
    - `ENABLED_MODULES=airlock`
    - `ENABLE_ONNX_NER=true`

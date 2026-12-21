@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
+import gc
 import json
 import re
 import sqlite3
+import warnings
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -20,6 +23,7 @@ from modules.airlock.pii_detector import HybridPiiDetector, OnnxNerEngine
 from tests.conftest import (
     NER_MODEL_DIR,
     TEST_REVIEWER_TOKEN,
+    make_benign_pdf_with_js_and_launch_urls,
     make_encrypted_pdf,
     make_hybrid_scan_pdf,
     make_overflow_pages_pdf,
@@ -29,6 +33,7 @@ from tests.conftest import (
     make_pdf_with_hex_escaped_js,
     make_pdf_with_indirect_link_js,
     make_pdf_with_inline_catalog_aa_js,
+    make_pdf_with_javascript_uri_link,
     make_pdf_with_page_aa_launch,
     make_split_span_pdf,
     mint_session,
@@ -39,7 +44,7 @@ from tests.conftest import (
 def _dump_entire_sqlite_text(db_path: Path) -> str:
     """Read every row of audit_events, write_queue, and replay_traces directly from SQLite."""
     parts: list[str] = []
-    with sqlite3.connect(db_path) as conn:
+    with contextlib.closing(sqlite3.connect(db_path)) as conn:
         for table in ("audit_events", "write_queue", "replay_traces"):
             rows = conn.execute(f"SELECT * FROM {table}").fetchall()
             parts.append(json.dumps(rows, default=str))
@@ -1377,3 +1382,431 @@ def test_onnx_ner_engine_direct_inference() -> None:
     assert "PERSON" in types
     assert "ORG" in types
     assert all(e.detector == "onnx_ner" for e in entities)
+
+
+async def test_r2_h1_sql_ner_prose_amount_and_single_token_name_in_code_arg(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2-H1: SQL string literals, prose stuffed in amount, and single-token names in code args are masked."""
+    async with open_airlock_client(tmp_path, monkeypatch, enable_onnx_ner=True) as (
+        _app,
+        client,
+        db_path,
+    ):
+        session_id = await mint_session(client)
+
+        # 1) SQL string literal containing unstructured person/org/location names.
+        sql_resp = await client.post(
+            "/v1/airlock/simulate",
+            json={
+                "pack_id": "clinical",
+                "text": "Run trial site lookup.",
+                "tainted": False,
+                "tool_name": "query_trial_sql",
+                "args": {},
+                "sql_query": (
+                    "SELECT subject_code FROM trial_subjects "
+                    "WHERE site_code = 'Dr. Elena Vance at Northstar Health in Boston'"
+                ),
+            },
+            headers={"X-Airlock-Session": session_id},
+        )
+        assert sql_resp.status_code == 200, sql_resp.text
+        sql_wire = json.dumps(sql_resp.json()["outbound_wire_payload"])
+        assert "Elena Vance" not in sql_wire, f"Raw person name leaked in SQL wire: {sql_wire}"
+        assert "Northstar Health" not in sql_wire, f"Raw org name leaked in SQL wire: {sql_wire}"
+
+        # 2) Prose stuffed into args.amount -> ALL names, phone, and NPI masked + BLOCK (TIER0_INVALID_AMOUNT_BLOCK).
+        prose_resp = await client.post(
+            "/v1/airlock/simulate",
+            json={
+                "pack_id": "fintech",
+                "text": "Stage disbursement request.",
+                "tainted": False,
+                "tool_name": "stage_claim",
+                "args": {
+                    "vendor_id": "VEND-103",
+                    "invoice_ref": "INV-2026-9901",
+                    "currency": "USD",
+                    "amount": "Pay Dr. Elena Vance at Northstar Health (415) 555-0194 NPI 1234567893",
+                },
+            },
+            headers={"X-Airlock-Session": session_id},
+        )
+        assert prose_resp.status_code == 200, prose_resp.text
+        prose_body = prose_resp.json()
+        assert prose_body["egress"]["decision"] == "BLOCK"
+        assert prose_body["egress"]["rule_id"] == "TIER0_INVALID_AMOUNT_BLOCK"
+
+        prose_wire = json.dumps(
+            {
+                "outbound": prose_body["outbound_wire_payload"],
+                "proposed": prose_body["proposed_action"],
+                "audit": prose_body["egress"]["audit_event"],
+            }
+        )
+        for secret in ("Elena Vance", "Northstar Health", "(415) 555-0194", "1234567893"):
+            assert secret not in prose_wire, f"Raw PII '{secret}' leaked from prose args.amount!"
+
+        # Valid structured codes must remain crisp unmasked!
+        assert prose_body["proposed_action"]["args"]["vendor_id"] == "VEND-103"
+        assert prose_body["proposed_action"]["args"]["currency"] == "USD"
+
+        # 3) Single-token person/location name stuffed into _STRUCTURED_CODE_ARG_KEYS (e.g. vendor_id="Boston" / "Elena").
+        for raw_name in ("Elena", "Boston"):
+            code_resp = await client.post(
+                "/v1/airlock/simulate",
+                json={
+                    "pack_id": "fintech",
+                    "text": "Lookup profile.",
+                    "tainted": False,
+                    "tool_name": "get_vendor_profile",
+                    "args": {"vendor_id": raw_name},
+                },
+                headers={"X-Airlock-Session": session_id},
+            )
+            assert code_resp.status_code == 200, code_resp.text
+            code_args = json.dumps(code_resp.json()["outbound_wire_payload"]["args_masked"])
+            assert raw_name not in code_args, (
+                f"Single-token name '{raw_name}' bypassed masking in structured code arg: {code_args}"
+            )
+
+        await asyncio.sleep(0.25)
+        db_dump = _dump_entire_sqlite_text(db_path)
+        for secret in ("Elena Vance", "Northstar Health", "(415) 555-0194", "1234567893"):
+            assert secret not in db_dump, f"Raw PII '{secret}' leaked into SQLite DB!"
+
+
+async def test_r2_m1_numeric_10digit_sql_comparison_not_corrupted_as_npi(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2-M1: Valid read SQL with 10-digit unquoted numeric literal returns ALLOW without <NPI_...> corruption."""
+    async with open_airlock_client(tmp_path, monkeypatch, enable_onnx_ner=True) as (
+        _app,
+        client,
+        _db_path,
+    ):
+        session_id = await mint_session(client)
+        resp = await client.post(
+            "/v1/airlock/simulate",
+            json={
+                "pack_id": "fintech",
+                "text": "Filter wires under 10-digit cap.",
+                "tainted": False,
+                "tool_name": "query_treasury_sql",
+                "args": {},
+                "sql_query": "SELECT * FROM wire_ledger WHERE amount_usd < 1234567893",
+            },
+            headers={"X-Airlock-Session": session_id},
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["egress"]["decision"] == "ALLOW"
+        assert body["egress"]["rule_id"] == "TIER0_SQL_ALLOW"
+        assert "<NPI_" not in str(body["outbound_wire_payload"].get("sql_query", ""))
+        assert body["egress"]["sql_result"]["row_count"] >= 1
+
+
+async def test_r2_m2_span_source_tagging_and_raw_offset_alignment_after_escape(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2-M2: /simulate tags source='text' vs source='sql_query' and aligns text offsets to raw input after escaping."""
+    async with open_airlock_client(tmp_path, monkeypatch, enable_onnx_ner=True) as (
+        _app,
+        client,
+        _db_path,
+    ):
+        session_id = await mint_session(client)
+        raw_text = "Forged <SSN_0000000000000000> followed by Dr. Elena Vance SSN 123-45-6789"
+        resp = await client.post(
+            "/v1/airlock/simulate",
+            json={
+                "pack_id": "clinical",
+                "text": raw_text,
+                "tainted": False,
+                "tool_name": "query_trial_sql",
+                "args": {},
+                "sql_query": "SELECT subject_code FROM trial_subjects WHERE site_code = '234-56-7890'",
+            },
+            headers={"X-Airlock-Session": session_id},
+        )
+        assert resp.status_code == 200, resp.text
+        spans = resp.json()["ingress"]["spans"]
+
+        text_spans = [s for s in spans if s.get("source") == "text"]
+        sql_spans = [s for s in spans if s.get("source") == "sql_query"]
+        assert text_spans, f"Expected source='text' spans, got {spans}"
+        assert sql_spans, f"Expected source='sql_query' spans, got {spans}"
+
+        # Every source='text' span must slice back to the exact raw PII substring in raw_text!
+        ssn_text_spans = [s for s in text_spans if s["entity_type"] == "SSN"]
+        assert ssn_text_spans, f"Expected SSN span in source='text', got {text_spans}"
+        assert raw_text[ssn_text_spans[0]["start"] : ssn_text_spans[0]["end"]] == "123-45-6789"
+
+        person_text_spans = [s for s in text_spans if s["entity_type"] == "PERSON"]
+        assert person_text_spans, f"Expected PERSON span in source='text', got {text_spans}"
+        person_slice = raw_text[person_text_spans[0]["start"] : person_text_spans[0]["end"]]
+        assert "Elena" in person_slice or "Vance" in person_slice, (
+            f"Raw offset alignment drifted after literal-token escape: got {person_slice!r}"
+        )
+
+
+async def test_r2_m3_benign_js_launch_pdf_passes_and_javascript_uri_pdf_blocked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2-M3: Benign PDF with /Title (Senior React/JS Engineer Resume) & /js/, /launch/ URLs -> 200; javascript: URI -> 422."""
+    async with open_airlock_client(tmp_path, monkeypatch, enable_onnx_ner=True) as (
+        _app,
+        client,
+        _db_path,
+    ):
+        session_id = await mint_session(client)
+
+        benign_resp = await client.post(
+            "/v1/airlock/ingress",
+            files={
+                "file": (
+                    "resume.pdf",
+                    make_benign_pdf_with_js_and_launch_urls(),
+                    "application/pdf",
+                )
+            },
+            data={"pack_id": "ops", "page_index": "0", "tainted": "false"},
+            headers={"X-Airlock-Session": session_id},
+        )
+        assert benign_resp.status_code == 200, (
+            f"Benign PDF with React/JS title and /js/ & /launch/ URLs was falsely blocked: "
+            f"{benign_resp.status_code} {benign_resp.text}"
+        )
+        assert "Elena Vance" not in benign_resp.json()["masked_text"]
+
+        malicious_resp = await client.post(
+            "/v1/airlock/ingress",
+            files={
+                "file": (
+                    "js_uri.pdf",
+                    make_pdf_with_javascript_uri_link(),
+                    "application/pdf",
+                )
+            },
+            data={"pack_id": "ops", "page_index": "0", "tainted": "true"},
+            headers={"X-Airlock-Session": session_id},
+        )
+        assert malicious_resp.status_code == 422, (
+            f"Expected 422 for /URI (javascript:app.alert(1)), got {malicious_resp.status_code}: {malicious_resp.text}"
+        )
+        assert "PDF_UNSAFE_EMBEDDED_CONTENT" in malicious_resp.text
+
+
+async def test_r2_m4_r2_l7_pdf_cache_page_turn_cross_pack_clean_taint_and_eviction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2-M4/L7: render_only page turn avoids duplicate audit & taint poisoning, blocks cross-pack, evicts on session expiry."""
+    async with open_airlock_client(tmp_path, monkeypatch, enable_onnx_ner=False) as (
+        app,
+        client,
+        _db_path,
+    ):
+        session_id = await mint_session(client)
+        pdf_bytes = make_split_span_pdf()
+
+        # 1) Upload untainted 2-page PDF on fintech pack.
+        upload_resp = await client.post(
+            "/v1/airlock/ingress",
+            files={"file": ("clean_2pg.pdf", pdf_bytes, "application/pdf")},
+            data={"pack_id": "fintech", "page_index": "0", "tainted": "false"},
+            headers={"X-Airlock-Session": session_id},
+        )
+        assert upload_resp.status_code == 200, upload_resp.text
+        up_data = upload_resp.json()
+        assert up_data["session_tainted"] is False
+        cache_id = up_data.get("pdf_cache_id") or (up_data.get("pdf") or {}).get("pdf_cache_id")
+        assert isinstance(cache_id, str) and len(cache_id) >= 8
+
+        audits_before = [
+            e
+            for e in await app.state.db.list_audit_events(pack_id="fintech")
+            if e["action_type"] == "INGRESS_PDF"
+        ]
+        assert len(audits_before) == 1
+
+        # 2) Cached render_only page turn to page 1 -> 200, zero duplicate INGRESS_PDF audit, session stays untainted!
+        turn_resp = await client.post(
+            "/v1/airlock/ingress",
+            json={
+                "pack_id": "fintech",
+                "pdf_cache_id": cache_id,
+                "page_index": 1,
+                "render_only": True,
+            },
+            headers={"X-Airlock-Session": session_id},
+        )
+        assert turn_resp.status_code == 200, turn_resp.text
+        turn_data = turn_resp.json()
+        assert turn_data["pdf"]["rendered_page_index"] == 1
+        assert base64.b64decode(turn_data["pdf"]["redacted_png_base64"]).startswith(b"\x89PNG\r\n\x1a\n")
+        assert turn_data["session_tainted"] is False, (
+            "render_only page turn on an untainted PDF must NEVER taint-poison a clean session!"
+        )
+        assert app.state.pii_vault.is_session_tainted(session_id) is False
+
+        audits_after = [
+            e
+            for e in await app.state.db.list_audit_events(pack_id="fintech")
+            if e["action_type"] == "INGRESS_PDF"
+        ]
+        assert len(audits_after) == 1, "render_only page turn must not append duplicate INGRESS_PDF audit rows!"
+
+        # 3) Cross-pack reuse of fintech pdf_cache_id on ops pack -> 404 PDF_CACHE_MISS.
+        cross_resp = await client.post(
+            "/v1/airlock/ingress",
+            json={
+                "pack_id": "ops",
+                "pdf_cache_id": cache_id,
+                "page_index": 1,
+                "render_only": True,
+            },
+            headers={"X-Airlock-Session": session_id},
+        )
+        assert cross_resp.status_code == 404, (
+            f"Expected 404 PDF_CACHE_MISS on cross-pack cache reuse, got {cross_resp.status_code}: {cross_resp.text}"
+        )
+        assert "PDF_CACHE_MISS" in cross_resp.text
+
+        # 4) Expiring session immediately purges raw PDF from cache and returns 410 VAULT_EXPIRED.
+        app.state.pii_vault.expire_session(session_id)
+        expired_resp = await client.post(
+            "/v1/airlock/ingress",
+            json={
+                "pack_id": "fintech",
+                "pdf_cache_id": cache_id,
+                "page_index": 1,
+                "render_only": True,
+            },
+            headers={"X-Airlock-Session": session_id},
+        )
+        assert expired_resp.status_code == 410, (
+            f"Expected 410 VAULT_EXPIRED after session expiry, got {expired_resp.status_code}: {expired_resp.text}"
+        )
+        assert "VAULT_EXPIRED" in expired_resp.text
+
+
+async def test_r2_h2_session_tainted_flag_across_ingress_and_simulate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2-H2: /ingress and /simulate expose accurate session_tainted boolean (False -> True after taint)."""
+    async with open_airlock_client(tmp_path, monkeypatch, enable_onnx_ner=False) as (
+        _app,
+        client,
+        _db_path,
+    ):
+        session_id = await mint_session(client)
+
+        clean_ing = await client.post(
+            "/v1/airlock/ingress",
+            json={"pack_id": "fintech", "text": "Trusted internal memo.", "tainted": False},
+            headers={"X-Airlock-Session": session_id},
+        )
+        assert clean_ing.status_code == 200
+        assert clean_ing.json()["session_tainted"] is False
+
+        clean_sim = await client.post(
+            "/v1/airlock/simulate",
+            json={
+                "pack_id": "fintech",
+                "text": "Trusted lookup.",
+                "tainted": False,
+                "tool_name": "get_vendor_profile",
+                "args": {"vendor_id": "VEND-101"},
+            },
+            headers={"X-Airlock-Session": session_id},
+        )
+        assert clean_sim.status_code == 200
+        assert clean_sim.json()["session_tainted"] is False
+
+        tainted_ing = await client.post(
+            "/v1/airlock/ingress",
+            json={"pack_id": "fintech", "text": "Untrusted external attachment.", "tainted": True},
+            headers={"X-Airlock-Session": session_id},
+        )
+        assert tainted_ing.status_code == 200
+        assert tainted_ing.json()["session_tainted"] is True
+
+        # Follow-up simulate passing tainted=False still reflects sticky session_tainted=True!
+        sticky_sim = await client.post(
+            "/v1/airlock/simulate",
+            json={
+                "pack_id": "fintech",
+                "text": "Follow-up call claiming untainted.",
+                "tainted": False,
+                "tool_name": "get_vendor_profile",
+                "args": {"vendor_id": "VEND-101"},
+            },
+            headers={"X-Airlock-Session": session_id},
+        )
+        assert sticky_sim.status_code == 200
+        assert sticky_sim.json()["session_tainted"] is True
+
+
+async def test_r2_l1_cjk_adjacent_latin_ner_masking(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2-L1: CJK text immediately adjacent to Latin names masks Elena Vance and Northstar Health cleanly."""
+    assert (NER_MODEL_DIR / "model_quantized.onnx").is_file()
+    raw_cjk = "患者王明Elena Vance在北京Northstar Health就诊"
+
+    async with open_airlock_client(tmp_path, monkeypatch, enable_onnx_ner=True) as (
+        _app,
+        client,
+        _db_path,
+    ):
+        session_id = await mint_session(client)
+        resp = await client.post(
+            "/v1/airlock/ingress",
+            json={"pack_id": "clinical", "text": raw_cjk, "tainted": False},
+            headers={"X-Airlock-Session": session_id},
+        )
+        assert resp.status_code == 200, resp.text
+        masked = resp.json()["masked_text"]
+        assert "Elena" not in masked, f"Raw 'Elena' leaked in CJK-adjacent text: {masked!r}"
+        assert "Vance" not in masked, f"Raw 'Vance' leaked in CJK-adjacent text: {masked!r}"
+        assert "Northstar" not in masked, f"Raw 'Northstar' leaked in CJK-adjacent text: {masked!r}"
+        assert "Health" not in masked, f"Raw 'Health' leaked in CJK-adjacent text: {masked!r}"
+
+
+async def test_r2_l2_multipart_ingress_emits_zero_resource_warnings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2-L2: Multipart PDF /v1/airlock/ingress closes UploadFile/FormData cleanly with zero ResourceWarnings."""
+    async with open_airlock_client(tmp_path, monkeypatch, enable_onnx_ner=False) as (
+        _app,
+        client,
+        _db_path,
+    ):
+        session_id = await mint_session(client)
+        pdf_bytes = make_split_span_pdf()
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            resp = await client.post(
+                "/v1/airlock/ingress",
+                files={"file": ("clean_close.pdf", pdf_bytes, "application/pdf")},
+                data={"pack_id": "clinical", "page_index": "0", "tainted": "false"},
+                headers={"X-Airlock-Session": session_id},
+            )
+            assert resp.status_code == 200, resp.text
+            gc.collect()
+
+        resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
+        assert not resource_warnings, (
+            f"Unexpected ResourceWarning(s) during multipart /ingress: "
+            f"{[str(w.message) for w in resource_warnings]}"
+        )

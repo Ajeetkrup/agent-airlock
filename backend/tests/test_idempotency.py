@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import sqlite3
 from pathlib import Path
 
@@ -71,13 +72,77 @@ def test_postgres_sql_dialect_generator_and_percent_escaping() -> None:
     assert adapted_like == "SELECT * FROM t WHERE x LIKE '%%foo%%' AND id = %s"
 
 
+def test_r2_l4_adapt_placeholders_comments_and_has_params_false() -> None:
+    """R2-L4: adapt_placeholders handles -- and /* */ comments with apostrophes and preserves % when has_params=False."""
+    line_comment_sql = (
+        "SELECT * FROM audit_events -- don't break quoting\n"
+        "WHERE pack_id = ? AND rule_id LIKE '%ALLOW%'"
+    )
+    adapted_line = adapt_placeholders(line_comment_sql, "postgres")
+    assert adapted_line == (
+        "SELECT * FROM audit_events -- don't break quoting\n"
+        "WHERE pack_id = %s AND rule_id LIKE '%%ALLOW%%'"
+    )
+
+    block_comment_sql = "SELECT /* it's a ? comment */ * FROM audit_events WHERE seq = ?"
+    adapted_block = adapt_placeholders(block_comment_sql, "postgres")
+    assert adapted_block == "SELECT /* it's a ? comment */ * FROM audit_events WHERE seq = %s"
+
+    # Parameterless SQL with has_params=False must NOT double literal '%' signs.
+    no_param_sql = "SELECT '100%' AS pct FROM audit_events"
+    assert adapt_placeholders(no_param_sql, "postgres", has_params=False) == no_param_sql
+
+
+async def test_r2_m5_verify_chain_fails_after_full_table_wipe_and_new_append(
+    tmp_path: Path,
+) -> None:
+    """R2-M5: Deleting all rows from audit_events and appending 1 new row (seq > 1) breaks verify_chain()."""
+    db_path = tmp_path / "wipe_test.db"
+    db = Database(sqlite_path=str(db_path))
+    await db.init()
+    try:
+        for idx in range(1, 6):
+            await db.append_audit_event(
+                traceparent=f"00-{idx:032x}-{idx + 20:016x}-01",
+                pack_id="fintech",
+                action_type="SIMULATE",
+                decision="ALLOW",
+                rule_id="TIER0_ALLOW",
+                actor_id="agent",
+                payload_sanitized={"step": idx},
+            )
+
+        # Wipe the entire audit_events table (SQLite AUTOINCREMENT keeps sqlite_sequence at 5).
+        with contextlib.closing(sqlite3.connect(db_path)) as raw_conn:
+            raw_conn.execute("DELETE FROM audit_events")
+            raw_conn.commit()
+
+        # Appending 1 new event starts at seq=6 (prev_hash=GENESIS_HASH) -> must fail expected_seq=1!
+        fresh = await db.append_audit_event(
+            traceparent="00-00000000000000000000000000000099-0000000000000099-01",
+            pack_id="fintech",
+            action_type="SIMULATE",
+            decision="ALLOW",
+            rule_id="TIER0_ALLOW",
+            actor_id="agent",
+            payload_sanitized={"step": 99},
+        )
+        assert int(fresh["seq"]) > 1
+
+        check = await db.verify_chain()
+        assert check.valid is False, "verify_chain() must reject first surviving row with seq > 1!"
+        assert check.corrupted_seq == int(fresh["seq"])
+    finally:
+        await db.close()
+
+
 async def test_50_concurrent_sqlite_wal_audit_writes_and_chain_integrity(tmp_path: Path) -> None:
     """50 concurrent SQLite WAL audit writes succeed with zero OperationalError and valid hash chain."""
     db_path = tmp_path / "wal_concurrent.db"
     db = Database(sqlite_path=str(db_path))
     await db.init()
     try:
-        with sqlite3.connect(db_path) as raw_conn:
+        with contextlib.closing(sqlite3.connect(db_path)) as raw_conn:
             mode = raw_conn.execute("PRAGMA journal_mode").fetchone()[0]
         assert str(mode).lower() == "wal"
 
@@ -128,7 +193,7 @@ async def test_direct_sqlite_mutation_breaks_verify_chain_at_exact_corrupted_seq
         assert clean.valid is True
         assert clean.checked_rows == 10
 
-        with sqlite3.connect(db_path) as raw_conn:
+        with contextlib.closing(sqlite3.connect(db_path)) as raw_conn:
             raw_conn.execute("UPDATE audit_events SET decision = 'ALLOW' WHERE seq = 6")
             raw_conn.commit()
 
@@ -182,7 +247,7 @@ async def test_verify_chain_detects_audit_sequence_gap(tmp_path: Path) -> None:
             payload_sanitized=payload_str,
             created_at=ts,
         )
-        with sqlite3.connect(db_path) as raw_conn:
+        with contextlib.closing(sqlite3.connect(db_path)) as raw_conn:
             raw_conn.execute(
                 """
                 INSERT INTO audit_events (

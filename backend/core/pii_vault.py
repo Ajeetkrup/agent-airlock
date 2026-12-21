@@ -9,6 +9,7 @@ import secrets
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal, Protocol, runtime_checkable
 
@@ -69,6 +70,8 @@ class PiiVaultProtocol(Protocol):
     def expire_session(self, session_id: str) -> None: ...
     def mark_session_tainted(self, session_id: str) -> None: ...
     def is_session_tainted(self, session_id: str) -> bool: ...
+    def session_remaining_ttl(self, session_id: str) -> float | None: ...
+    def register_eviction_callback(self, callback: Callable[[str], None]) -> None: ...
 
 
 class InMemoryPiiVault:
@@ -90,6 +93,7 @@ class InMemoryPiiVault:
         self._sessions: OrderedDict[str, _VaultSession] = OrderedDict()
         self._mcp_bindings: OrderedDict[str, str] = OrderedDict()
         self._expired_session_hashes: OrderedDict[str, float] = OrderedDict()
+        self._eviction_callbacks: list[Callable[[str], None]] = []
 
     @staticmethod
     def _hash_session_id(session_id: str) -> str:
@@ -102,7 +106,25 @@ class InMemoryPiiVault:
         while len(self._expired_session_hashes) > self._max_expired_history:
             self._expired_session_hashes.popitem(last=False)
 
-    def _prune_expired_locked(self) -> None:
+    def register_eviction_callback(self, callback: Callable[[str], None]) -> None:
+        """Register a callback ``cb(session_id)`` invoked whenever a session expires or is evicted."""
+        with self._lock:
+            if callback not in self._eviction_callbacks:
+                self._eviction_callbacks.append(callback)
+
+    def _notify_evicted(self, evicted_ids: list[str]) -> None:
+        if not evicted_ids:
+            return
+        with self._lock:
+            callbacks = list(self._eviction_callbacks)
+        for sid in evicted_ids:
+            for cb in callbacks:
+                try:
+                    cb(sid)
+                except Exception:
+                    pass
+
+    def _prune_expired_locked(self) -> list[str]:
         now = time.monotonic()
         expired_ids = [
             sid for sid, sess in self._sessions.items() if now >= sess.expires_at
@@ -117,23 +139,35 @@ class InMemoryPiiVault:
             ]
             for mcp_id in stale_mcp:
                 self._mcp_bindings.pop(mcp_id, None)
+        return expired_ids
 
-    def _get_live_session_locked(self, session_id: str) -> _VaultSession:
-        self._prune_expired_locked()
+    def _get_live_session_locked(self, session_id: str) -> tuple[_VaultSession, list[str]]:
+        evicted = self._prune_expired_locked()
         if not session_id:
-            raise VaultSessionError("Missing PII Vault session ID")
+            return self._raise_with_notify(VaultSessionError("Missing PII Vault session ID"), evicted)
         session = self._sessions.get(session_id)
         if session is not None:
             self._sessions.move_to_end(session_id)
-            return session
+            return session, evicted
         if self._hash_session_id(session_id) in self._expired_session_hashes:
-            raise VaultExpiredError("PII Vault session has expired or been evicted")
-        raise VaultSessionError("Unminted or unknown PII Vault session")
+            return self._raise_with_notify(
+                VaultExpiredError("PII Vault session has expired or been evicted"), evicted
+            )
+        return self._raise_with_notify(
+            VaultSessionError("Unminted or unknown PII Vault session"), evicted
+        )
+
+    def _raise_with_notify(self, exc: Exception, evicted: list[str]) -> _VaultSession:
+        # Store pending notifications for outer callers via exception attribute if needed.
+        if evicted:
+            exc._evicted_sessions = evicted  # type: ignore[attr-defined]
+        raise exc
 
     def mint_session(self) -> str:
         """Mint a new high-entropy server-side PII Vault session."""
+        evicted: list[str] = []
         with self._lock:
-            self._prune_expired_locked()
+            evicted.extend(self._prune_expired_locked())
             session_id = secrets.token_urlsafe(32)
             now = time.monotonic()
             self._sessions[session_id] = _VaultSession(
@@ -148,6 +182,7 @@ class InMemoryPiiVault:
             while len(self._sessions) > self.max_sessions:
                 evicted_id, _ = self._sessions.popitem(last=False)
                 self._record_expired_locked(evicted_id)
+                evicted.append(evicted_id)
                 stale_mcp = [
                     mcp_id
                     for mcp_id, bound_sid in self._mcp_bindings.items()
@@ -155,42 +190,84 @@ class InMemoryPiiVault:
                 ]
                 for mcp_id in stale_mcp:
                     self._mcp_bindings.pop(mcp_id, None)
-            return session_id
+        self._notify_evicted(evicted)
+        return session_id
 
     def bind_mcp_session(self, mcp_session_id: str) -> str:
         """Bind an MCP session identifier to a server-minted PII Vault session."""
         if not mcp_session_id or not mcp_session_id.strip():
             raise VaultSessionError("MCP session ID cannot be empty")
         key = mcp_session_id.strip()
+        evicted: list[str] = []
         with self._lock:
-            self._prune_expired_locked()
+            evicted.extend(self._prune_expired_locked())
             existing = self._mcp_bindings.get(key)
             if existing and existing in self._sessions:
                 self._mcp_bindings.move_to_end(key)
                 self._sessions.move_to_end(existing)
-                return existing
-            new_sid = self.mint_session()
-            self._mcp_bindings[key] = new_sid
-            self._mcp_bindings.move_to_end(key)
-            while len(self._mcp_bindings) > self.max_sessions * 2:
-                self._mcp_bindings.popitem(last=False)
-            return new_sid
+                result_sid = existing
+            else:
+                new_sid = secrets.token_urlsafe(32)
+                now = time.monotonic()
+                self._sessions[new_sid] = _VaultSession(
+                    session_id=new_sid,
+                    secret=secrets.token_bytes(32),
+                    created_at=now,
+                    expires_at=now + self.ttl_seconds,
+                    token_to_entry=OrderedDict(),
+                    value_key_to_token={},
+                )
+                self._sessions.move_to_end(new_sid)
+                while len(self._sessions) > self.max_sessions:
+                    evicted_id, _ = self._sessions.popitem(last=False)
+                    self._record_expired_locked(evicted_id)
+                    evicted.append(evicted_id)
+                    stale_mcp = [
+                        mcp_id
+                        for mcp_id, bound_sid in self._mcp_bindings.items()
+                        if bound_sid == evicted_id
+                    ]
+                    for mcp_id in stale_mcp:
+                        self._mcp_bindings.pop(mcp_id, None)
+                self._mcp_bindings[key] = new_sid
+                self._mcp_bindings.move_to_end(key)
+                while len(self._mcp_bindings) > self.max_sessions * 2:
+                    self._mcp_bindings.popitem(last=False)
+                result_sid = new_sid
+        self._notify_evicted(evicted)
+        return result_sid
 
     def has_session(self, session_id: str) -> bool:
         if not session_id:
             return False
         with self._lock:
-            self._prune_expired_locked()
-            return session_id in self._sessions
+            evicted = self._prune_expired_locked()
+            present = session_id in self._sessions
+        self._notify_evicted(evicted)
+        return present
 
     def is_expired_session(self, session_id: str) -> bool:
         if not session_id:
             return False
         with self._lock:
-            self._prune_expired_locked()
+            evicted = self._prune_expired_locked()
             if session_id in self._sessions:
-                return False
-            return self._hash_session_id(session_id) in self._expired_session_hashes
+                expired = False
+            else:
+                expired = self._hash_session_id(session_id) in self._expired_session_hashes
+        self._notify_evicted(evicted)
+        return expired
+
+    def session_remaining_ttl(self, session_id: str) -> float | None:
+        """Return remaining TTL in seconds for a live session, or None if absent/expired."""
+        if not session_id:
+            return None
+        with self._lock:
+            evicted = self._prune_expired_locked()
+            session = self._sessions.get(session_id)
+            remaining = max(0.0, session.expires_at - time.monotonic()) if session is not None else None
+        self._notify_evicted(evicted)
+        return remaining
 
     def expire_session(self, session_id: str) -> None:
         """Explicitly expire a session (useful for rotation and deterministic expiry tests)."""
@@ -204,24 +281,35 @@ class InMemoryPiiVault:
             ]
             for mcp_id in stale_mcp:
                 self._mcp_bindings.pop(mcp_id, None)
+        self._notify_evicted([session_id])
 
     def mark_session_tainted(self, session_id: str) -> None:
         """Mark a live PII Vault session as tainted (automatically expires with session TTL)."""
-        with self._lock:
-            session = self._get_live_session_locked(session_id)
-            session.tainted = True
+        evicted: list[str] = []
+        try:
+            with self._lock:
+                session, evicted = self._get_live_session_locked(session_id)
+                session.tainted = True
+        except Exception as exc:
+            evicted = getattr(exc, "_evicted_sessions", evicted)
+            self._notify_evicted(evicted)
+            raise
+        self._notify_evicted(evicted)
 
     def is_session_tainted(self, session_id: str) -> bool:
         """Return True if ``session_id`` is live and marked tainted; False otherwise."""
         if not session_id:
             return False
         with self._lock:
-            self._prune_expired_locked()
+            evicted = self._prune_expired_locked()
             session = self._sessions.get(session_id)
             if session is None:
-                return False
-            self._sessions.move_to_end(session_id)
-            return session.tainted
+                tainted = False
+            else:
+                self._sessions.move_to_end(session_id)
+                tainted = session.tainted
+        self._notify_evicted(evicted)
+        return tainted
 
     @staticmethod
     def escape_literal_tokens(text: str) -> tuple[str, int]:
@@ -239,42 +327,50 @@ class InMemoryPiiVault:
         clean_type = re.sub(r"[^A-Z0-9_]", "_", entity_type.strip().upper()) or "PII"
         normalized = " ".join(raw_value.strip().split()).lower()
 
-        with self._lock:
-            session = self._get_live_session_locked(session_id)
-            value_key = (clean_type, normalized)
-            existing_token = session.value_key_to_token.get(value_key)
-            if existing_token and existing_token in session.token_to_entry:
-                entry = session.token_to_entry[existing_token]
-                if suppressed:
-                    entry.suppressed = True
-                session.token_to_entry.move_to_end(existing_token)
-                return existing_token
+        evicted: list[str] = []
+        try:
+            with self._lock:
+                session, evicted = self._get_live_session_locked(session_id)
+                value_key = (clean_type, normalized)
+                existing_token = session.value_key_to_token.get(value_key)
+                if existing_token and existing_token in session.token_to_entry:
+                    entry = session.token_to_entry[existing_token]
+                    if suppressed:
+                        entry.suppressed = True
+                    session.token_to_entry.move_to_end(existing_token)
+                    result_token = existing_token
+                else:
+                    base_msg = f"{clean_type}:{normalized}".encode()
+                    attempt = 0
+                    while True:
+                        digest_input = base_msg if attempt == 0 else base_msg + f":{attempt}".encode()
+                        hex16 = hmac.new(session.secret, digest_input, hashlib.sha256).hexdigest()[:16]
+                        candidate = f"<{clean_type}_{hex16}>"
+                        if candidate not in session.token_to_entry:
+                            break
+                        attempt += 1
 
-            base_msg = f"{clean_type}:{normalized}".encode()
-            attempt = 0
-            while True:
-                digest_input = base_msg if attempt == 0 else base_msg + f":{attempt}".encode()
-                hex16 = hmac.new(session.secret, digest_input, hashlib.sha256).hexdigest()[:16]
-                candidate = f"<{clean_type}_{hex16}>"
-                if candidate not in session.token_to_entry:
-                    break
-                attempt += 1
+                    while len(session.token_to_entry) >= self.max_entries_per_session:
+                        _, evicted_entry = session.token_to_entry.popitem(last=False)
+                        session.value_key_to_token.pop(
+                            (evicted_entry.entity_type, evicted_entry.normalized_value), None
+                        )
 
-            while len(session.token_to_entry) >= self.max_entries_per_session:
-                _, evicted = session.token_to_entry.popitem(last=False)
-                session.value_key_to_token.pop(
-                    (evicted.entity_type, evicted.normalized_value), None
-                )
-
-            session.token_to_entry[candidate] = _VaultEntry(
-                token=candidate,
-                entity_type=clean_type,
-                raw_value=raw_value,
-                normalized_value=normalized,
-                suppressed=suppressed,
-            )
-            session.value_key_to_token[value_key] = candidate
-            return candidate
+                    session.token_to_entry[candidate] = _VaultEntry(
+                        token=candidate,
+                        entity_type=clean_type,
+                        raw_value=raw_value,
+                        normalized_value=normalized,
+                        suppressed=suppressed,
+                    )
+                    session.value_key_to_token[value_key] = candidate
+                    result_token = candidate
+        except Exception as exc:
+            evicted = getattr(exc, "_evicted_sessions", evicted)
+            self._notify_evicted(evicted)
+            raise
+        self._notify_evicted(evicted)
+        return result_token
 
     def detokenize(
         self,
@@ -292,44 +388,53 @@ class InMemoryPiiVault:
         - When ``require_live_tokens=True``, any ``<TYPE_hex16>`` token absent from the
           live session raises ``VaultExpiredError``.
         """
-        with self._lock:
-            session = self._get_live_session_locked(session_id)
+        evicted: list[str] = []
+        try:
+            with self._lock:
+                session, evicted = self._get_live_session_locked(session_id)
 
-            if role == "viewer":
-                if require_live_tokens:
-                    for match in _VAULT_TOKEN_RE.finditer(text):
-                        if match.group(0) not in session.token_to_entry:
-                            raise VaultExpiredError(
-                                f"Token {match.group(0)} is no longer live in PII Vault"
-                            )
-                return text
-
-            if role != "authorized_reviewer":
-                raise VaultSessionError(f"Unsupported detokenization role: {role!r}")
-
-            normalized_allowed = (
-                {item.strip().upper() for item in allowed_types}
-                if allowed_types is not None
-                else set()
-            )
-
-            def _replace(match: re.Match[str]) -> str:
-                full_token = match.group(0)
-                entry = session.token_to_entry.get(full_token)
-                if entry is None:
+                if role == "viewer":
                     if require_live_tokens:
-                        raise VaultExpiredError(
-                            f"Token {full_token} is no longer live in PII Vault"
-                        )
-                    return full_token
-                session.token_to_entry.move_to_end(full_token)
-                if entry.suppressed or entry.entity_type not in normalized_allowed:
-                    return full_token
-                return entry.raw_value
+                        for match in _VAULT_TOKEN_RE.finditer(text):
+                            if match.group(0) not in session.token_to_entry:
+                                raise VaultExpiredError(
+                                    f"Token {match.group(0)} is no longer live in PII Vault"
+                                )
+                    result_text = text
+                elif role != "authorized_reviewer":
+                    raise VaultSessionError(f"Unsupported detokenization role: {role!r}")
+                else:
+                    normalized_allowed = (
+                        {item.strip().upper() for item in allowed_types}
+                        if allowed_types is not None
+                        else set()
+                    )
 
-            return _VAULT_TOKEN_RE.sub(_replace, text)
+                    def _replace(match: re.Match[str]) -> str:
+                        full_token = match.group(0)
+                        entry = session.token_to_entry.get(full_token)
+                        if entry is None:
+                            if require_live_tokens:
+                                raise VaultExpiredError(
+                                    f"Token {full_token} is no longer live in PII Vault"
+                                )
+                            return full_token
+                        session.token_to_entry.move_to_end(full_token)
+                        if entry.suppressed or entry.entity_type not in normalized_allowed:
+                            return full_token
+                        return entry.raw_value
+
+                    result_text = _VAULT_TOKEN_RE.sub(_replace, text)
+        except Exception as exc:
+            evicted = getattr(exc, "_evicted_sessions", evicted)
+            self._notify_evicted(evicted)
+            raise
+        self._notify_evicted(evicted)
+        return result_text
 
     def active_session_count(self) -> int:
         with self._lock:
-            self._prune_expired_locked()
-            return len(self._sessions)
+            evicted = self._prune_expired_locked()
+            count = len(self._sessions)
+        self._notify_evicted(evicted)
+        return count

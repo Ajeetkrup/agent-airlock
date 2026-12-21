@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 DetectorKind = Literal["onnx_ner", "regex_checksum"]
 
 # Strictly linear-time regexes (no nested quantifiers / catastrophic backtracking).
+_LITERAL_TOKEN_RE = re.compile(r"<([A-Z0-9_]+_[0-9a-fA-F]{4,32})>")
 _ESCAPED_OR_LIVE_TOKEN_RE = re.compile(
     r"\[ESCAPED_TOKEN:[A-Z0-9_]+_[0-9a-fA-F]{4,32}\]|<[A-Z0-9_]+_[0-9a-fA-F]{4,32}>"
 )
@@ -95,6 +96,55 @@ class MaskResult:
     escaped_literal_tokens: int
     entities: list[DetectedEntity]
     detectors_active: list[str]
+
+
+def align_escaped_entities_to_raw(
+    raw_text: str,
+    entities: list[DetectedEntity],
+) -> list[DetectedEntity]:
+    """Map entity offsets from vault-escaped text back to exact original raw_text offsets."""
+    if not entities:
+        return []
+
+    matches = list(_LITERAL_TOKEN_RE.finditer(raw_text))
+    if not matches:
+        return entities
+
+    esc_to_raw: list[int] = []
+    raw_cursor = 0
+    for m in matches:
+        for idx in range(raw_cursor, m.start()):
+            esc_to_raw.append(idx)
+        replacement = f"[ESCAPED_TOKEN:{m.group(1)}]"
+        for _ in replacement:
+            esc_to_raw.append(m.start())
+        raw_cursor = m.end()
+    for idx in range(raw_cursor, len(raw_text)):
+        esc_to_raw.append(idx)
+    esc_to_raw.append(len(raw_text))
+
+    aligned: list[DetectedEntity] = []
+    max_esc_idx = len(esc_to_raw) - 1
+    for ent in entities:
+        s_idx = min(max(0, ent.start), max_esc_idx)
+        e_idx = min(max(s_idx, ent.end), max_esc_idx)
+        raw_start = esc_to_raw[s_idx]
+        raw_end = esc_to_raw[e_idx]
+        if raw_end <= raw_start:
+            raw_end = min(len(raw_text), raw_start + max(1, len(ent.text)))
+        aligned.append(
+            DetectedEntity(
+                entity_type=ent.entity_type,
+                start=raw_start,
+                end=raw_end,
+                text=ent.text,
+                detector=ent.detector,
+                confidence=ent.confidence,
+                token=ent.token,
+                suppressed=ent.suppressed,
+            )
+        )
+    return aligned
 
 
 def _luhn_valid(digits: str) -> bool:
@@ -287,7 +337,66 @@ def _is_punct_or_symbol(ch: str) -> bool:
     return bool(cat) and cat[0] in {"P", "S"}
 
 
-def _find_piece_in_window(text: str, piece: str, start_idx: int, window_end: int) -> tuple[int, int] | None:
+def _is_cjk_char(ch: str) -> bool:
+    code = ord(ch)
+    return (
+        0x4E00 <= code <= 0x9FFF
+        or 0x3040 <= code <= 0x30FF
+        or 0xAC00 <= code <= 0xD7AF
+        or 0x3400 <= code <= 0x4DBF
+    )
+
+
+def _is_ascii_latin(ch: str) -> bool:
+    return ("A" <= ch <= "Z") or ("a" <= ch <= "z")
+
+
+def _insert_cjk_latin_boundaries(text: str) -> tuple[str, list[int]]:
+    """Insert virtual spaces between adjacent CJK and ASCII Latin chars with exact index mapping (R2-L1)."""
+    out_chars: list[str] = []
+    virtual_to_orig: list[int] = []
+    for idx, ch in enumerate(text):
+        if idx > 0:
+            prev = text[idx - 1]
+            if (_is_cjk_char(prev) and _is_ascii_latin(ch)) or (
+                _is_ascii_latin(prev) and _is_cjk_char(ch)
+            ):
+                out_chars.append(" ")
+                virtual_to_orig.append(-1)
+        out_chars.append(ch)
+        virtual_to_orig.append(idx)
+    return "".join(out_chars), virtual_to_orig
+
+
+def _map_virtual_offsets_to_orig(
+    virtual_offsets: list[tuple[int, int]],
+    virtual_to_orig: list[int],
+) -> list[tuple[int, int]]:
+    mapped: list[tuple[int, int]] = []
+    n_map = len(virtual_to_orig)
+    for v_start, v_end in virtual_offsets:
+        if v_end <= v_start or v_start >= n_map:
+            mapped.append((0, 0))
+            continue
+        clamped_end = min(v_end, n_map)
+        orig_indices = [
+            virtual_to_orig[pos]
+            for pos in range(max(0, v_start), clamped_end)
+            if virtual_to_orig[pos] >= 0
+        ]
+        if not orig_indices:
+            mapped.append((0, 0))
+        else:
+            mapped.append((orig_indices[0], orig_indices[-1] + 1))
+    return mapped
+
+
+def _find_piece_in_window(
+    text: str,
+    piece: str,
+    start_idx: int,
+    window_end: int,
+) -> tuple[int, int] | None:
     pos = text.find(piece, start_idx, window_end)
     if pos != -1:
         return pos, pos + len(piece)
@@ -313,7 +422,7 @@ def _find_piece_in_window(text: str, piece: str, start_idx: int, window_end: int
 
 
 def _align_wordpiece_offsets(text: str, tokens: list[str]) -> list[tuple[int, int]]:
-    """Deterministically align WordPiece tokens (including ## subwords and [UNK]) to character offsets."""
+    """Deterministically align WordPiece tokens (including ## subwords, CJK, and [UNK]) to offsets."""
     offsets: list[tuple[int, int]] = []
     n = len(text)
     num_tokens = len(tokens)
@@ -337,8 +446,14 @@ def _align_wordpiece_offsets(text: str, tokens: list[str]) -> list[tuple[int, in
                 offsets.append((n, n))
                 continue
 
-            # Look ahead to the immediate next real token to bound [UNK] accurately without
-            # swallowing adjacent punctuation/brackets (e.g., "(🚀) Dr. Elena Vance" or "【Elena Vance】").
+            # BertPreTokenizer isolates every single CJK character and punctuation/symbol char.
+            if _is_cjk_char(text[start]) or _is_punct_or_symbol(text[start]):
+                cursor = start + 1
+                offsets.append((start, cursor))
+                continue
+
+            # Look ahead to immediate next real token to bound [UNK] accurately without
+            # swallowing adjacent punctuation/brackets.
             next_tok = tokens[idx + 1] if (idx + 1) < num_tokens else ""
             if next_tok and next_tok not in {"[UNK]", "[CLS]", "[SEP]", "[PAD]"}:
                 next_piece = next_tok[2:] if next_tok.startswith("##") else next_tok
@@ -355,19 +470,14 @@ def _align_wordpiece_offsets(text: str, tokens: list[str]) -> list[tuple[int, in
                         cursor = end
                         continue
 
-            # If another [UNK] immediately follows or no lookahead match exists:
-            # single punctuation/symbol character (emoji/CJK bracket) consumes 1 char;
-            # otherwise advance until whitespace or punctuation/symbol boundary.
-            if _is_punct_or_symbol(text[start]):
-                cursor = start + 1
-            else:
-                cursor = start + 1
-                while (
-                    cursor < n
-                    and not text[cursor].isspace()
-                    and not _is_punct_or_symbol(text[cursor])
-                ):
-                    cursor += 1
+            cursor = start + 1
+            while (
+                cursor < n
+                and not text[cursor].isspace()
+                and not _is_punct_or_symbol(text[cursor])
+                and not _is_cjk_char(text[cursor])
+            ):
+                cursor += 1
             offsets.append((start, cursor))
             continue
 
@@ -401,7 +511,7 @@ class OnnxNerEngine:
         *,
         max_window_tokens: int = 256,
         stride_tokens: int = 48,
-        min_confidence: float = 0.55,
+        min_confidence: float = 0.45,
     ) -> None:
         base = Path(model_dir)
         model_path = base / "model_quantized.onnx"
@@ -455,16 +565,18 @@ class OnnxNerEngine:
         self._min_confidence = min_confidence
 
     def _encode_with_offsets(self, text: str) -> tuple[list[int], list[str], list[tuple[int, int]]]:
-        encoding = self._tokenizer.encode(text, add_special_tokens=False)
+        spaced_text, virtual_to_orig = _insert_cjk_latin_boundaries(text)
+        encoding = self._tokenizer.encode(spaced_text, add_special_tokens=False)
         ids = [int(i) for i in encoding.ids]
         if not ids:
             return [], [], []
         if hasattr(encoding, "tokens") and hasattr(encoding, "offsets"):
             tokens = list(encoding.tokens)
-            offsets = [(int(s), int(e)) for s, e in encoding.offsets]
-            return ids, tokens, offsets
-        tokens = [str(self._tokenizer.id_to_token(i) or "") for i in ids]
-        offsets = _align_wordpiece_offsets(text, tokens)
+            virtual_offsets = [(int(s), int(e)) for s, e in encoding.offsets]
+        else:
+            tokens = [str(self._tokenizer.id_to_token(i) or "") for i in ids]
+            virtual_offsets = _align_wordpiece_offsets(spaced_text, tokens)
+        offsets = _map_virtual_offsets_to_orig(virtual_offsets, virtual_to_orig)
         return ids, tokens, offsets
 
     def _run_window(

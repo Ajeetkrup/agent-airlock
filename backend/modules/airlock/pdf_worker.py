@@ -11,25 +11,273 @@ HYBRID_SCAN_IMAGE_COVERAGE_THRESHOLD = 0.35
 HYBRID_SCAN_MIN_TEXT_CHARS = 50
 
 _PDF_NAME_HEX_RE = re.compile(r"#([0-9A-Fa-f]{2})")
-_UNSAFE_PDF_ACTION_RE = re.compile(
-    r"/(?:JavaScript|JS|Launch|EmbeddedFiles|RichMedia|XFA|SubmitForm)(?=[\s/<(\[\]>]|$)",
-    re.IGNORECASE,
+_PDF_DELIMITERS = frozenset("()<>[]{}/%")
+_PDF_WHITESPACE = frozenset("\x00\t\n\x0c\r ")
+
+_UNSAFE_PDF_NAMES = frozenset(
+    {
+        "javascript",
+        "js",
+        "launch",
+        "embeddedfiles",
+        "richmedia",
+        "xfa",
+        "submitform",
+    }
+)
+
+_UNSAFE_URI_SCHEMES = (
+    "javascript:",
+    "vbscript:",
+    "data:",
+    "file:",
 )
 
 
 def _unescape_pdf_names(raw: str) -> str:
-    """Decode #XX hex escapes inside PDF name tokens (e.g., /#4AAvaScript -> /JAvaScript)."""
+    """Decode #XX hex escapes strictly inside PDF name tokens."""
     return _PDF_NAME_HEX_RE.sub(lambda m: chr(int(m.group(1), 16)), raw)
 
 
-def _check_object_str_for_unsafe_content(obj_str: str, context: str) -> None:
+def _decode_pdf_literal_string(obj_str: str, start_idx: int) -> tuple[str, int]:
+    """Read a PDF literal string starting at '(' (with nested parens & backslash escapes)."""
+    n = len(obj_str)
+    i = start_idx + 1
+    depth = 1
+    chars: list[str] = []
+
+    while i < n and depth > 0:
+        ch = obj_str[i]
+        if ch == "\\":
+            i += 1
+            if i >= n:
+                break
+            esc = obj_str[i]
+            if esc == "n":
+                chars.append("\n")
+                i += 1
+            elif esc == "r":
+                chars.append("\r")
+                i += 1
+            elif esc == "t":
+                chars.append("\t")
+                i += 1
+            elif esc == "b":
+                chars.append("\b")
+                i += 1
+            elif esc == "f":
+                chars.append("\f")
+                i += 1
+            elif esc in {"(", ")", "\\"}:
+                chars.append(esc)
+                i += 1
+            elif esc == "\r":
+                i += 2 if (i + 1 < n and obj_str[i + 1] == "\n") else 1
+            elif esc == "\n":
+                i += 1
+            elif "0" <= esc <= "7":
+                oct_digits = esc
+                i += 1
+                for _ in range(2):
+                    if i < n and "0" <= obj_str[i] <= "7":
+                        oct_digits += obj_str[i]
+                        i += 1
+                    else:
+                        break
+                chars.append(chr(int(oct_digits, 8)))
+            else:
+                chars.append(esc)
+                i += 1
+        elif ch == "(":
+            depth += 1
+            chars.append(ch)
+            i += 1
+        elif ch == ")":
+            depth -= 1
+            if depth > 0:
+                chars.append(ch)
+            i += 1
+        else:
+            chars.append(ch)
+            i += 1
+
+    return "".join(chars), i
+
+
+def _decode_pdf_hex_string(obj_str: str, start_idx: int) -> tuple[str, int]:
+    """Read a PDF hex string starting at single '<' until '>' and decode bytes."""
+    n = len(obj_str)
+    i = start_idx + 1
+    hex_chars: list[str] = []
+    while i < n and obj_str[i] != ">":
+        ch = obj_str[i]
+        if ch not in _PDF_WHITESPACE:
+            hex_chars.append(ch)
+        i += 1
+    if i < n and obj_str[i] == ">":
+        i += 1
+
+    hex_str = "".join(hex_chars)
+    if len(hex_str) % 2 == 1:
+        hex_str += "0"
+    try:
+        raw_bytes = bytes.fromhex(hex_str)
+    except ValueError:
+        return "", i
+
+    if raw_bytes.startswith(b"\xfe\xff"):
+        return raw_bytes[2:].decode("utf-16-be", errors="ignore"), i
+    if raw_bytes.startswith(b"\xff\xfe"):
+        return raw_bytes[2:].decode("utf-16-le", errors="ignore"), i
+    return raw_bytes.decode("latin-1", errors="ignore"), i
+
+
+def _scan_pdf_object(obj_str: str) -> tuple[list[str], list[str], list[int]]:
+    """Lex a PDF object string into (name_tokens, uri_strings, indirect_uri_xrefs).
+
+    Literal strings (...) and hex strings <...> are NEVER scanned as PDF name tokens,
+    preventing false positives on benign text/URLs like '/Title (Senior React/JS Engineer)'
+    or 'https://nextjs.org/docs/js/routing', while extracting /URI values for scheme checks.
+    """
+    names: list[str] = []
+    uris: list[str] = []
+    indirect_uri_xrefs: list[int] = []
+
+    n = len(obj_str)
+    i = 0
+    expect_uri_value = False
+
+    while i < n:
+        ch = obj_str[i]
+
+        if ch in _PDF_WHITESPACE:
+            i += 1
+            continue
+
+        # PDF comment: skip to end of line.
+        if ch == "%":
+            while i < n and obj_str[i] not in {"\n", "\r"}:
+                i += 1
+            continue
+
+        # Dictionary delimiters << and >>.
+        if ch == "<" and i + 1 < n and obj_str[i + 1] == "<":
+            expect_uri_value = False
+            i += 2
+            continue
+        if ch == ">" and i + 1 < n and obj_str[i + 1] == ">":
+            expect_uri_value = False
+            i += 2
+            continue
+
+        if ch in {"[", "]"}:
+            expect_uri_value = False
+            i += 1
+            continue
+
+        # PDF literal string (...).
+        if ch == "(":
+            decoded_str, i = _decode_pdf_literal_string(obj_str, i)
+            if expect_uri_value:
+                uris.append(decoded_str)
+                expect_uri_value = False
+            continue
+
+        # PDF hex string <...>.
+        if ch == "<":
+            decoded_str, i = _decode_pdf_hex_string(obj_str, i)
+            if expect_uri_value:
+                uris.append(decoded_str)
+                expect_uri_value = False
+            continue
+
+        # PDF name token /...
+        if ch == "/":
+            i += 1
+            start = i
+            while i < n and obj_str[i] not in _PDF_WHITESPACE and obj_str[i] not in _PDF_DELIMITERS:
+                i += 1
+            raw_name = obj_str[start:i]
+            decoded_name = _unescape_pdf_names(raw_name)
+            names.append(decoded_name)
+            expect_uri_value = decoded_name.lower() == "uri"
+            continue
+
+        # Other token (number, indirect ref `N G R`, keyword).
+        start = i
+        while i < n and obj_str[i] not in _PDF_WHITESPACE and obj_str[i] not in _PDF_DELIMITERS:
+            i += 1
+        token = obj_str[start:i]
+        if expect_uri_value:
+            if token.isdigit():
+                # Check for indirect reference `<obj> <gen> R`.
+                j = i
+                while j < n and obj_str[j] in _PDF_WHITESPACE:
+                    j += 1
+                gen_start = j
+                while j < n and obj_str[j].isdigit():
+                    j += 1
+                if j > gen_start:
+                    k = j
+                    while k < n and obj_str[k] in _PDF_WHITESPACE:
+                        k += 1
+                    if k < n and obj_str[k] == "R" and (
+                        k + 1 >= n or obj_str[k + 1] in _PDF_WHITESPACE or obj_str[k + 1] in _PDF_DELIMITERS
+                    ):
+                        indirect_uri_xrefs.append(int(token))
+                        i = k + 1
+            expect_uri_value = False
+
+    return names, uris, indirect_uri_xrefs
+
+
+def _is_unsafe_uri(uri: str) -> bool:
+    """Check URI scheme case-insensitively after stripping embedded whitespace & control chars."""
+    normalized = "".join(ch for ch in uri if ord(ch) > 32).lower()
+    return normalized.startswith(_UNSAFE_URI_SCHEMES)
+
+
+def _extract_standalone_string(obj_str: str) -> str | None:
+    stripped = obj_str.strip()
+    if stripped.startswith("("):
+        val, _ = _decode_pdf_literal_string(stripped, 0)
+        return val
+    if stripped.startswith("<") and not stripped.startswith("<<"):
+        val, _ = _decode_pdf_hex_string(stripped, 0)
+        return val
+    return None
+
+
+def _check_object_str_for_unsafe_content(
+    doc: pymupdf.Document,
+    obj_str: str,
+    context: str,
+) -> None:
     if not obj_str:
         return
-    decoded = _unescape_pdf_names(obj_str)
-    if _UNSAFE_PDF_ACTION_RE.search(decoded):
-        raise ValueError(
-            f"PDF_UNSAFE_EMBEDDED_CONTENT: Blocked unsafe embedded JavaScript, Launch, XFA, RichMedia, SubmitForm, or attachment in {context}."
-        )
+    names, uris, indirect_uri_xrefs = _scan_pdf_object(obj_str)
+    for name in names:
+        if name.lower() in _UNSAFE_PDF_NAMES:
+            raise ValueError(
+                f"PDF_UNSAFE_EMBEDDED_CONTENT: Blocked unsafe PDF name '/{name}' in {context}."
+            )
+    for uri in uris:
+        if _is_unsafe_uri(uri):
+            raise ValueError(
+                f"PDF_UNSAFE_EMBEDDED_CONTENT: Blocked unsafe URI scheme in {context}."
+            )
+    for ref_xref in indirect_uri_xrefs:
+        if ref_xref <= 0:
+            continue
+        try:
+            ref_str = doc.xref_object(ref_xref, compressed=False)
+        except Exception:
+            continue
+        resolved = _extract_standalone_string(ref_str)
+        if resolved is not None and _is_unsafe_uri(resolved):
+            raise ValueError(
+                f"PDF_UNSAFE_EMBEDDED_CONTENT: Blocked unsafe indirect /URI scheme in {context} (xref {ref_xref})."
+            )
 
 
 def _check_document_security(doc: pymupdf.Document) -> None:
@@ -43,13 +291,12 @@ def _check_document_security(doc: pymupdf.Document) -> None:
             "PDF_UNSAFE_EMBEDDED_CONTENT: PDF contains embedded file attachments."
         )
 
-    # Scan trailer + EVERY indirect xref object in the PDF so indirect Link /A, inline /AA,
-    # page /AA, XFA, RichMedia, SubmitForm, and #XX-obfuscated PDF names fail closed.
+    # Scan trailer + EVERY indirect xref object via proper PDF lexical tokenization.
     try:
         trailer_str = doc.xref_object(-1, compressed=False)
     except Exception:
         trailer_str = ""
-    _check_object_str_for_unsafe_content(trailer_str, "PDF trailer")
+    _check_object_str_for_unsafe_content(doc, trailer_str, "PDF trailer")
 
     xref_len = doc.xref_length()
     for xref in range(1, xref_len):
@@ -57,7 +304,7 @@ def _check_document_security(doc: pymupdf.Document) -> None:
             obj_str = doc.xref_object(xref, compressed=False)
         except Exception:
             continue
-        _check_object_str_for_unsafe_content(obj_str, f"PDF xref {xref}")
+        _check_object_str_for_unsafe_content(doc, obj_str, f"PDF xref {xref}")
 
 
 def _check_page_annotations_and_extract_widgets(
@@ -75,6 +322,7 @@ def _check_page_annotations_and_extract_widgets(
         if annot_xref > 0:
             try:
                 _check_object_str_for_unsafe_content(
+                    doc,
                     doc.xref_object(annot_xref, compressed=False),
                     f"page {page_index} annotation xref {annot_xref}",
                 )
@@ -107,6 +355,7 @@ def _check_page_annotations_and_extract_widgets(
         if widget_xref > 0:
             try:
                 _check_object_str_for_unsafe_content(
+                    doc,
                     doc.xref_object(widget_xref, compressed=False),
                     f"page {page_index} widget xref {widget_xref}",
                 )
@@ -431,6 +680,7 @@ _PACK_PRESET_COPY: dict[str, dict[str, str]] = {
         "line2": "Site Coordinator: Dr. Aaron Patel at Pacific Oncology Institute",
         "contact": "Email: elena.vance@northstar-health.example | Phone: (415) 555-0194",
         "domain_id": "Patient Record: MRN-84729104 | Provider NPI: 1234567893",
+        "ssn_prefix": "Subject SSN: ",
         "iban": "Trial Stipend IBAN: DE89370400440532013000",
         "p2_title": "Page 2 - Clinical Adverse Event Follow-Up",
         "p2_line1": "Medical Monitor: Dr. Hannah Brooks at Helix Biopharma",
@@ -441,10 +691,11 @@ _PACK_PRESET_COPY: dict[str, dict[str, str]] = {
     },
     "fintech": {
         "title": "FinTech Wire & Treasury Settlement Dossier",
-        "line1": "Attending Signer: Dr. Elena Vance at Northstar Health",
-        "line2": "Treasury Approver: Marcus Sterling at Meridian Capital Partners",
-        "contact": "Contact Email: elena.vance@northstar-health.example | Phone: (415) 555-0194",
-        "domain_id": "Vendor Reference: VEND-102 | Provider NPI: 1234567893",
+        "line1": "Treasury Approver: Marcus Sterling at Meridian Capital Partners",
+        "line2": "Clearing Officer: Sophia Chen at Apex Clearing Systems",
+        "contact": "Contact Email: marcus.sterling@meridiancap.example | Phone: (212) 555-0148",
+        "domain_id": "Vendor Reference: VEND-102 | Wire Batch: BATCH-2026-8812",
+        "ssn_prefix": "Signatory SSN: ",
         "iban": "Settlement IBAN: DE89370400440532013000",
         "p2_title": "Page 2 - Secondary Wire Settlement Addendum",
         "p2_line1": "Authorized Signatory: Priya Patel at Apex Treasury Group",
@@ -458,7 +709,8 @@ _PACK_PRESET_COPY: dict[str, dict[str, str]] = {
         "line1": "Data Steward: Priya Patel at Apex Analytics Group",
         "line2": "Audit Reviewer: Daniel Mercer at Summit Financial Labs",
         "contact": "Contact Email: priya.patel@apex-analytics.example | Phone: (312) 555-0182",
-        "domain_id": "Cost Center: CC-4401 | Record Reference: MRN-84729104",
+        "domain_id": "Cost Center: CC-4401 | Warehouse Role: ANALYTICS_READONLY",
+        "ssn_prefix": "Steward SSN: ",
         "iban": "Clearing Account IBAN: DE89370400440532013000",
         "p2_title": "Page 2 - Warehouse Access & Cost Allocation",
         "p2_line1": "Analytics Director: Clara Diaz at Meridian Data Corp",
@@ -470,13 +722,14 @@ _PACK_PRESET_COPY: dict[str, dict[str, str]] = {
     "ops": {
         "title": "Production Incident & Runbook Escalation Dossier",
         "line1": "Incident Commander: Jordan Reyes at CloudForge Systems",
-        "line2": "On-Call SRE: Dr. Elena Vance at Northstar Health",
+        "line2": "Release Lead: Naomi Lin at Vector Infrastructure",
         "contact": "Pager Email: jordan.reyes@cloudforge.example | Phone: (206) 555-0167",
-        "domain_id": "Incident Ticket: INC-94821 | Provider NPI: 1234567893",
+        "domain_id": "Incident Ticket: INC-94821 | Cluster Region: US-WEST-2",
+        "ssn_prefix": "On-Call SSN: ",
         "iban": "Emergency Vendor IBAN: DE89370400440532013000",
         "p2_title": "Page 2 - Postmortem Remediation Addendum",
-        "p2_line1": "Engineering Manager: Naomi Lin at Vector Infrastructure",
-        "p2_line2": "Escalation Contact: naomi.lin@vectorinfra.example",
+        "p2_line1": "Engineering Manager: Devon Brooks at Harbor Cloud Ops",
+        "p2_line2": "Escalation Contact: devon.brooks@harborops.example",
         "p2_line3": "Postmortem ID: PM-2026-118 | Cloud Credit Adjustment: 9500.00 USD",
         "overflow_title": "Ops Incident Telemetry Dump",
         "scan_watermark": "CONFIDENTIAL SCAN",
@@ -502,7 +755,7 @@ def generate_preset_pdf(preset_id: str, pack_id: str = "fintech") -> bytes:
             y_ssn = 198.0
             x = 72.0
             for chunk, color in (
-                ("Taxpayer SSN: ", (0.0, 0.0, 0.0)),
+                (copy["ssn_prefix"], (0.0, 0.0, 0.0)),
                 ("123-", (0.02, 0.02, 0.02)),
                 ("45-", (0.0, 0.0, 0.0)),
                 ("6789", (0.02, 0.02, 0.02)),

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
   Activity,
@@ -85,9 +85,11 @@ export function ConsoleShell() {
   // Strictly React memory state (NEVER localStorage or sessionStorage!)
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [sessionTtl, setSessionTtl] = useState<number | null>(null);
+  const [sessionTainted, setSessionTainted] = useState<boolean>(false);
   const [isMintingSession, setIsMintingSession] = useState<boolean>(false);
   const [reviewerToken, setReviewerToken] = useState<string>("");
   const [reviewerId, setReviewerId] = useState<string>("reviewer@airlock.local");
+  const sessionReqSeqRef = useRef<number>(0);
 
   const [byok, setByok] = useState<ByokConfig>({
     provider: "",
@@ -137,50 +139,60 @@ export function ConsoleShell() {
   }, []);
 
   const rotateSession = useCallback(async () => {
+    const reqSeq = ++sessionReqSeqRef.current;
     setIsMintingSession(true);
     try {
       const minted = await mintSession();
-      setSessionId(minted.session_id);
-      setSessionTtl(minted.ttl_seconds);
+      if (sessionReqSeqRef.current === reqSeq) {
+        setSessionId(minted.session_id);
+        setSessionTtl(minted.ttl_seconds);
+        setSessionTainted(false);
+      }
     } catch (err) {
-      setReadyError(toAirlockApiError(err));
+      if (sessionReqSeqRef.current === reqSeq) {
+        setReadyError(toAirlockApiError(err));
+      }
     } finally {
-      setIsMintingSession(false);
+      if (sessionReqSeqRef.current === reqSeq) {
+        setIsMintingSession(false);
+      }
     }
   }, []);
 
-  // Mint ephemeral vault session & check backend readiness on mount
+  // Mint ephemeral vault session & check backend readiness in parallel on mount
   useEffect(() => {
     let active = true;
+    const reqSeq = ++sessionReqSeqRef.current;
 
-    const initConsole = async () => {
-      try {
-        const status = await fetchReadyStatus();
+    const readyTask = fetchReadyStatus()
+      .then((status) => {
         if (active) {
           setReadyStatus(status);
           setReadyError(null);
         }
-      } catch (err) {
+      })
+      .catch((err) => {
         if (active) {
           setReadyStatus(null);
           setReadyError(toAirlockApiError(err));
         }
-      }
+      });
 
-      try {
-        const minted = await mintSession();
-        if (active) {
+    const sessionTask = mintSession()
+      .then((minted) => {
+        if (active && sessionReqSeqRef.current === reqSeq) {
           setSessionId(minted.session_id);
           setSessionTtl(minted.ttl_seconds);
+          setSessionTainted(false);
         }
-      } catch (err) {
-        if (active) {
+      })
+      .catch((err) => {
+        if (active && sessionReqSeqRef.current === reqSeq) {
           setReadyError(toAirlockApiError(err));
         }
-      }
-    };
+      });
 
-    void initConsole();
+    void Promise.all([readyTask, sessionTask]);
     return () => {
       active = false;
     };
@@ -209,8 +221,17 @@ export function ConsoleShell() {
   const handleSelectPack = (nextPack: PackId) => {
     if (nextPack === packId) return;
     setPackError(null);
+    setSessionTainted(false);
+    void rotateSession();
     router.replace(`/?pack=${nextPack}`, { scroll: false });
   };
+
+  const selectTab = useCallback((nextTab: WorkspaceTab) => {
+    setActiveTab(nextTab);
+    if (nextTab === "queue") {
+      setAuditRefreshSignal((n) => n + 1);
+    }
+  }, []);
 
   const handleProviderChange = (provider: LlmProvider) => {
     setLastExecutionMode(null);
@@ -346,6 +367,20 @@ export function ConsoleShell() {
                   Rotate Session
                 </button>
               </div>
+
+              {/* Sticky Session Taint Alert Badge */}
+              {sessionTainted && (
+                <button
+                  type="button"
+                  onClick={() => void rotateSession()}
+                  disabled={isMintingSession}
+                  title="Sticky session taint is active on the current vault session. Click to mint a fresh untainted session."
+                  className="inline-flex items-center gap-1.5 rounded border border-purple-300 bg-purple-50 px-2.5 py-1 text-xs font-semibold text-purple-900 hover:bg-purple-100 disabled:opacity-50 transition-colors cursor-pointer"
+                >
+                  <span className="h-1.5 w-1.5 rounded-full bg-rose-600 shrink-0" />
+                  <span>Session Tainted — Rotate to Clear</span>
+                </button>
+              )}
 
               {/* Execution Mode Badge */}
               <ExecutionModeBadge
@@ -602,7 +637,7 @@ export function ConsoleShell() {
                   <button
                     key={tab.id}
                     type="button"
-                    onClick={() => setActiveTab(tab.id)}
+                    onClick={() => selectTab(tab.id)}
                     className={`inline-flex items-center gap-2 border-b-2 px-3.5 py-2.5 text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
                       active
                         ? "border-blue-700 text-blue-700"
@@ -642,10 +677,16 @@ export function ConsoleShell() {
             packId={packId}
             pack={packConfig?.pack_id === packId ? packConfig : null}
             sessionId={sessionId}
+            sessionTainted={sessionTainted}
+            isRotatingSession={isMintingSession}
             byok={byok}
             onExecutionModeChange={(mode) => setLastExecutionMode(mode)}
+            onSessionTainted={(isTainted) => {
+              if (isTainted) setSessionTainted(true);
+            }}
+            onRotateSession={() => void rotateSession()}
             onAuditMutated={() => setAuditRefreshSignal((n) => n + 1)}
-            onOpenApprovalQueue={() => setActiveTab("queue")}
+            onOpenApprovalQueue={() => selectTab("queue")}
           />
         </div>
 
@@ -655,6 +696,10 @@ export function ConsoleShell() {
             packId={packId}
             pack={packConfig?.pack_id === packId ? packConfig : null}
             sessionId={sessionId}
+            onSessionTainted={(isTainted) => {
+              if (isTainted) setSessionTainted(true);
+            }}
+            onAuditMutated={() => setAuditRefreshSignal((n) => n + 1)}
           />
         </div>
 

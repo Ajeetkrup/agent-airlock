@@ -1,0 +1,12 @@
+.git/
+**/.venv/
+**/node_modules/
+**/out/
+**/.next/
+backend/models/
+backend/data/
+**/__pycache__/
+**/*.pyc
+**/*.pyo
+*.db*
+.env*

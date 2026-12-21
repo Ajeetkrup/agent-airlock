@@ -44,6 +44,7 @@ class BulkheadRuntime:
         self._pdf_max_tasks_per_child = pdf_max_tasks_per_child
         self._mp_context = multiprocessing.get_context("spawn")
         self._pdf_pool_lock = asyncio.Lock()
+        self._pdf_exec_lock = asyncio.Lock()
         self._pdf_pool: ProcessPoolExecutor = self._create_pdf_pool()
         self._cpu_pool: ThreadPoolExecutor = ThreadPoolExecutor(
             max_workers=cpu_max_workers,
@@ -96,25 +97,35 @@ class BulkheadRuntime:
             timeout=max(0.0, deadline - time.monotonic()),
         )
         try:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            lock_remaining = deadline - time.monotonic()
+            if lock_remaining <= 0:
                 raise TimeoutError("PDF processing deadline exceeded while waiting for admission")
 
-            pool = self._pdf_pool
-            loop = asyncio.get_running_loop()
+            await asyncio.wait_for(self._pdf_exec_lock.acquire(), timeout=lock_remaining)
             try:
-                return await asyncio.wait_for(
-                    loop.run_in_executor(pool, fn, *args),
-                    timeout=remaining,
-                )
-            except TimeoutError:
-                await self._recycle_pdf_pool(pool, kill_workers=True)
-                raise
-            except BrokenProcessPool as exc:
-                await self._recycle_pdf_pool(pool, kill_workers=True)
-                raise PdfPoolUnavailableError(
-                    "PDF worker process terminated unexpectedly; pool recycled"
-                ) from exc
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        "PDF processing deadline exceeded while waiting for worker pool"
+                    )
+
+                pool = self._pdf_pool
+                loop = asyncio.get_running_loop()
+                try:
+                    return await asyncio.wait_for(
+                        loop.run_in_executor(pool, fn, *args),
+                        timeout=remaining,
+                    )
+                except TimeoutError:
+                    await self._recycle_pdf_pool(pool, kill_workers=True)
+                    raise
+                except BrokenProcessPool as exc:
+                    await self._recycle_pdf_pool(pool, kill_workers=True)
+                    raise PdfPoolUnavailableError(
+                        "PDF worker process terminated unexpectedly; pool recycled"
+                    ) from exc
+            finally:
+                self._pdf_exec_lock.release()
         finally:
             self.pdf_admission_sem.release()
 

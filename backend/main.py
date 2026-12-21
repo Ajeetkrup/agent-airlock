@@ -15,6 +15,7 @@ from fastapi.responses import JSONResponse
 
 from core.bulkheads import BulkheadRuntime
 from core.db import Database
+from core.envelope import HealthResponse, ReadyResponse
 from core.llm_router import LlmRouter
 from core.middleware import TRACEPARENT_ID, EdgeMiddleware
 from core.pii_vault import InMemoryPiiVault
@@ -191,11 +192,16 @@ def create_app(enabled_modules: str | None = None) -> FastAPI:
             headers=headers,
         )
 
-    @application.get("/health", tags=["runtime"])
-    async def health() -> dict[str, str]:
-        return {"status": "ok"}
+    @application.get("/health", tags=["runtime"], response_model=HealthResponse)
+    async def health() -> HealthResponse:
+        return HealthResponse(status="ok")
 
-    @application.get("/ready", tags=["runtime"])
+    @application.get(
+        "/ready",
+        tags=["runtime"],
+        response_model=ReadyResponse,
+        responses={503: {"model": ReadyResponse}},
+    )
     async def ready() -> JSONResponse:
         db: Database | None = getattr(application.state, "db", None)
         bulkheads: BulkheadRuntime | None = getattr(application.state, "bulkheads", None)
@@ -216,16 +222,28 @@ def create_app(enabled_modules: str | None = None) -> FastAPI:
             onnx_ok = onnx_status in {"loaded", "disabled"}
 
         is_ready = db_ok and pools_ok and onnx_ok
-        payload = {
-            "status": "ready" if is_ready else "not_ready",
-            "db": "ok" if db_ok else "unavailable",
-            "dialect": db.dialect if db is not None else "unknown",
-            "onnx_ner": onnx_status,
-            "pdf_pool": "ready" if pools_ok else "unavailable",
-            "cpu_pool": "ready" if pools_ok else "unavailable",
-            "enabled_modules": list(resolved_modules),
-        }
-        return JSONResponse(content=payload, status_code=200 if is_ready else 503)
+        detail: str | None = None
+        if not is_ready:
+            reasons: list[str] = []
+            if not db_ok:
+                reasons.append("database unavailable")
+            if not pools_ok:
+                reasons.append("bulkhead pools unavailable")
+            if not onnx_ok:
+                reasons.append(f"ONNX NER status={onnx_status}")
+            detail = "; ".join(reasons)
+
+        payload = ReadyResponse(
+            status="ready" if is_ready else "not_ready",
+            db="ok" if db_ok else "unavailable",
+            dialect=db.dialect if db is not None else "unknown",
+            onnx_ner=onnx_status,
+            pdf_pool="ready" if pools_ok else "unavailable",
+            cpu_pool="ready" if pools_ok else "unavailable",
+            enabled_modules=list(resolved_modules),
+            detail=detail,
+        )
+        return JSONResponse(content=payload.model_dump(), status_code=200 if is_ready else 503)
 
     for mod_name in resolved_modules:
         _register_module(application, mod_name)

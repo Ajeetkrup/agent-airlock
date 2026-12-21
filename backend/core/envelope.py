@@ -7,7 +7,7 @@ import json
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -88,6 +88,7 @@ class PiiSpan(BaseModel):
     detector: str = "regex_checksum"
     score: float = Field(default=1.0, ge=0.0, le=1.0)
     suppressed: bool = False
+    source: Literal["text", "sql_query", "pdf"] = "text"
     page_index: int | None = None
     bboxes: list[list[float]] = Field(default_factory=list)
 
@@ -150,3 +151,18 @@ class LlmProposal(BaseModel):
     provider: str = "deterministic"
     model: str = "tier0-deterministic"
     rationale: str = ""
+
+
+class HealthResponse(BaseModel):
+    status: Literal["ok"] = "ok"
+
+
+class ReadyResponse(BaseModel):
+    status: Literal["ready", "not_ready"]
+    db: str
+    dialect: str
+    onnx_ner: str
+    pdf_pool: str
+    cpu_pool: str
+    enabled_modules: list[str]
+    detail: str | None = None

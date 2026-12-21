@@ -13,11 +13,14 @@ from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import APIRouter, FastAPI, Header, HTTPException, Query, Request
+import sqlglot
+from fastapi import APIRouter, FastAPI, Header, HTTPException, Query, Request, Security
 from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.security import APIKeyHeader
 from fastmcp import FastMCP
 from fastmcp.server.dependencies import get_http_headers
 from pydantic import BaseModel, Field, ValidationError
+from sqlglot import exp
 from starlette.routing import Route
 
 from core.bulkheads import BulkheadRuntime
@@ -29,6 +32,8 @@ from core.packs import load_all_packs
 from core.pii_vault import PiiVaultProtocol, VaultExpiredError, VaultSessionError
 from modules.airlock.pdf_ingress import (
     PdfIngressError,
+    clear_pdf_cache,
+    evict_cached_pdfs_for_session,
     process_pdf_ingress,
     render_cached_pdf_page,
 )
@@ -36,6 +41,7 @@ from modules.airlock.pii_detector import (
     DetectedEntity,
     HybridPiiDetector,
     OnnxNerEngine,
+    align_escaped_entities_to_raw,
     detect_regex_checksum_pii,
 )
 from modules.airlock.policy_replay import (
@@ -54,9 +60,11 @@ from modules.airlock.taint_gate import (
 
 logger = logging.getLogger(__name__)
 
+_REVIEWER_TOKEN_SCHEME = APIKeyHeader(name="X-Reviewer-Token", auto_error=False)
+
 
 # ---------------------------------------------------------------------------
-# Typed OpenAPI 3.1 Request / Response Schemas (H10, L2)
+# Typed OpenAPI 3.1 Request / Response Schemas (H10, L2, R2-H2, R2-M2, R2-L5)
 # ---------------------------------------------------------------------------
 
 
@@ -117,6 +125,7 @@ class IngressResponse(BaseModel):
     session_id: str
     pack_id: str
     tainted: bool
+    session_tainted: bool = False
     escaped_literal_tokens: int
     masked_text: str
     spans: list[PiiSpan]
@@ -202,6 +211,7 @@ class SimulateResponse(BaseModel):
     traceparent: str
     session_id: str
     pack_id: str
+    session_tainted: bool = False
     execution_mode: str
     confidence_mode: str
     ingress: IngressResponse
@@ -263,6 +273,9 @@ class ReplayResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 _VAULT_TOKEN_RE = re.compile(r"<[A-Z0-9_]+_[0-9a-f]{16}>")
+_STRICT_NUMERIC_AMOUNT_RE = re.compile(r"^[+-]?\$?\s*\d[\d,]*(?:\.\d+)?$")
+_STRICT_CODE_TOKEN_RE = re.compile(r"^(?:[A-Z]{2,5}|[A-Za-z0-9]*[\d_-][A-Za-z0-9_-]{0,31})$")
+
 _STRUCTURED_CODE_ARG_KEYS = frozenset(
     {
         "currency",
@@ -317,7 +330,6 @@ class _McpAsgiProxy:
         self.sub_app = sub_app
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        # Fail closed on MCP requests when ENABLE_ONNX_NER=true and ONNX NER failed to load (H5).
         if (
             scope.get("type") == "http"
             and _is_onnx_enabled()
@@ -452,19 +464,127 @@ def _mask_regex_only_string(
 def _mask_sql_query_pii(
     sql_query: str | None,
     *,
+    detector: HybridPiiDetector,
     vault: PiiVaultProtocol,
     session_id: str,
     suppressed_types: set[str],
 ) -> tuple[str | None, list[DetectedEntity], int]:
-    """Escape literal tokens and mask checksum/regex PII inside SQL queries without mangling SQL keywords."""
+    """AST-aware SQL PII masker (R2-H1, R2-M1): masks all string literals & comments via FULL hybrid NER+regex.
+
+    Unquoted numeric comparisons (e.g. `WHERE amount_usd < 1234567893`) stay intact, while
+    unparseable SQL falls back to full `detector.mask_text(...)` so zero raw PII leaks.
+    """
     if sql_query is None:
         return None, [], 0
-    return _mask_regex_only_string(
-        sql_query,
-        vault=vault,
-        session_id=session_id,
-        suppressed_types=suppressed_types,
-    )
+    if not sql_query.strip():
+        return sql_query, [], 0
+
+    try:
+        parsed_stmts = sqlglot.parse(sql_query, read="duckdb")
+    except Exception:
+        parsed_stmts = []
+
+    if not parsed_stmts or any(stmt is None for stmt in parsed_stmts):
+        # Malformed/unparseable SQL: fail safe with full hybrid PII masking.
+        fallback_res = detector.mask_text(
+            sql_query,
+            vault=vault,
+            session_id=session_id,
+            suppressed_types=suppressed_types,
+        )
+        aligned = align_escaped_entities_to_raw(sql_query, fallback_res.entities)
+        return fallback_res.masked_text, aligned, fallback_res.escaped_literal_tokens
+
+    collected_entities: list[DetectedEntity] = []
+    minted_tokens: set[str] = set()
+    total_escaped = 0
+    search_cursor = 0
+
+    def _mask_sql_fragment(raw_fragment: str, *, allow_strict_code_skip: bool) -> str:
+        nonlocal total_escaped, search_cursor
+        if not raw_fragment:
+            return raw_fragment
+
+        stripped = raw_fragment.strip()
+        if (
+            allow_strict_code_skip
+            and len(stripped.split()) <= 1
+            and _STRICT_CODE_TOKEN_RE.match(stripped)
+        ):
+            masked, ents, esc = _mask_regex_only_string(
+                raw_fragment,
+                vault=vault,
+                session_id=session_id,
+                suppressed_types=suppressed_types,
+            )
+        else:
+            res = detector.mask_text(
+                raw_fragment,
+                vault=vault,
+                session_id=session_id,
+                suppressed_types=suppressed_types,
+            )
+            masked = res.masked_text
+            ents = res.entities
+            esc = res.escaped_literal_tokens
+
+        total_escaped += esc
+        frag_pos = sql_query.find(raw_fragment, search_cursor)
+        if frag_pos == -1:
+            frag_pos = sql_query.find(raw_fragment)
+        base_offset = frag_pos if frag_pos >= 0 else 0
+        if frag_pos >= 0:
+            search_cursor = frag_pos + len(raw_fragment)
+
+        aligned_ents = align_escaped_entities_to_raw(raw_fragment, ents)
+        for ent in aligned_ents:
+            if ent.token:
+                minted_tokens.add(ent.token)
+            collected_entities.append(
+                DetectedEntity(
+                    entity_type=ent.entity_type,
+                    start=base_offset + ent.start,
+                    end=base_offset + ent.end,
+                    text=ent.text,
+                    detector=ent.detector,
+                    confidence=ent.confidence,
+                    token=ent.token,
+                    suppressed=ent.suppressed,
+                )
+            )
+        return masked
+
+    for stmt in parsed_stmts:
+        assert stmt is not None
+        for node in stmt.walk():
+            if isinstance(node, exp.Literal) and node.is_string:
+                raw_lit = str(node.this or "")
+                masked_lit = _mask_sql_fragment(raw_lit, allow_strict_code_skip=True)
+                node.set("this", masked_lit)
+
+            if getattr(node, "comments", None):
+                new_comments = [
+                    _mask_sql_fragment(str(comment), allow_strict_code_skip=False)
+                    for comment in node.comments
+                ]
+                node.comments = new_comments
+
+    masked_sql = "; ".join(stmt.sql(dialect="duckdb") for stmt in parsed_stmts if stmt is not None)
+
+    # Final safety sweep: escape any unminted <TYPE_hex> literal tokens outside string literals.
+    placeholders: dict[str, str] = {}
+    working_sql = masked_sql
+    for idx, tok in enumerate(sorted(minted_tokens)):
+        if tok in working_sql:
+            marker = f"__AIRLOCK_SQL_TOK_{idx}__"
+            placeholders[marker] = tok
+            working_sql = working_sql.replace(tok, marker)
+    working_sql, extra_esc = vault.escape_literal_tokens(working_sql)
+    total_escaped += extra_esc
+    for marker, tok in placeholders.items():
+        working_sql = working_sql.replace(marker, tok)
+
+    return working_sql, collected_entities, total_escaped
 
 
 def _mask_string_for_arg(
@@ -489,18 +609,19 @@ def _mask_string_for_arg(
                 working = working.replace(tok, marker)
 
     key_low = (current_key or "").strip().lower()
+    stripped_working = working.strip()
 
     if depth == 1 and key_low == "sql_query" and allow_top_level_sql:
-        # Top-level SQL on a declared SQL read tool: escape literal tokens + regex/checksum PII only.
-        masked, _ents, esc_count = _mask_regex_only_string(
+        masked_sql, _ents, esc_count = _mask_sql_query_pii(
             working,
+            detector=detector,
             vault=vault,
             session_id=session_id,
             suppressed_types=suppressed_types,
         )
-    elif key_low in MONETARY_ARG_KEYS:
-        # Monetary keys: always escape literal tokens and mask non-numeric PII (SSN/IBAN/MRN/EMAIL),
-        # never mangling 10-digit numeric dollar amounts as NPI/PHONE (H3).
+        masked = masked_sql if masked_sql is not None else working
+    elif key_low in MONETARY_ARG_KEYS and _STRICT_NUMERIC_AMOUNT_RE.match(stripped_working):
+        # Strictly numeric monetary amounts only: shield 10-digit numbers from NPI/PHONE mangling (H3, R2-H1).
         masked, _ents, esc_count = _mask_regex_only_string(
             working,
             vault=vault,
@@ -508,7 +629,12 @@ def _mask_string_for_arg(
             suppressed_types=suppressed_types,
             skip_entity_types=frozenset({"NPI", "PHONE"}),
         )
-    elif key_low in _STRUCTURED_CODE_ARG_KEYS and len(working.split()) <= 1:
+    elif (
+        key_low in _STRUCTURED_CODE_ARG_KEYS
+        and len(stripped_working.split()) <= 1
+        and _STRICT_CODE_TOKEN_RE.match(stripped_working)
+    ):
+        # Strictly structured code tokens only (e.g. USD, VEND-103, INV-2026-8812), NEVER names like Elena/Boston (R2-H1).
         masked, _ents, esc_count = _mask_regex_only_string(
             working,
             vault=vault,
@@ -516,7 +642,7 @@ def _mask_string_for_arg(
             suppressed_types=suppressed_types,
         )
     else:
-        # Full hybrid ONNX NER + regex/checksum + literal-token escaping (including nested "sql_query"!).
+        # Full hybrid ONNX NER + regex/checksum + literal-token escaping.
         res = detector.mask_text(
             working,
             vault=vault,
@@ -543,7 +669,7 @@ def _mask_nested_value(
     allow_top_level_sql: bool = False,
     preserved_live_tokens: set[str] | None = None,
 ) -> tuple[Any, int]:
-    """Recursively mask EVERY string in args with ZERO skip_keys bypass (H1)."""
+    """Recursively mask EVERY string in args with ZERO skip_keys bypass (H1, R2-H1)."""
     if isinstance(value, str):
         return _mask_string_for_arg(
             value,
@@ -626,13 +752,14 @@ def _mask_text_args_and_sql(
     session_id: str,
     suppressed_types: set[str],
     allow_top_level_sql: bool,
-) -> tuple[Any, dict[str, Any], str | None, list[DetectedEntity], int]:
+) -> tuple[Any, list[DetectedEntity], dict[str, Any], str | None, list[DetectedEntity], int]:
     mask_res = detector.mask_text(
         text,
         vault=vault,
         session_id=session_id,
         suppressed_types=suppressed_types,
     )
+    aligned_text_entities = align_escaped_entities_to_raw(text, mask_res.entities)
     masked_args, args_esc = _mask_nested_value(
         args,
         detector=detector,
@@ -644,12 +771,13 @@ def _mask_text_args_and_sql(
     )
     masked_sql, sql_entities, sql_esc = _mask_sql_query_pii(
         sql_query,
+        detector=detector,
         vault=vault,
         session_id=session_id,
         suppressed_types=suppressed_types,
     )
     total_escaped = mask_res.escaped_literal_tokens + args_esc + sql_esc
-    return mask_res, masked_args, masked_sql, sql_entities, total_escaped
+    return mask_res, aligned_text_entities, masked_args, masked_sql, sql_entities, total_escaped
 
 
 def _detokenize_nested_value(
@@ -691,7 +819,11 @@ def _detokenize_nested_value(
     return value
 
 
-def _serialize_entities(entities: list[Any]) -> list[dict[str, Any]]:
+def _serialize_entities(
+    entities: list[Any],
+    *,
+    source: Literal["text", "sql_query", "pdf"] = "text",
+) -> list[dict[str, Any]]:
     return [
         {
             "entity_type": ent.entity_type,
@@ -701,6 +833,7 @@ def _serialize_entities(entities: list[Any]) -> list[dict[str, Any]]:
             "detector": ent.detector,
             "score": round(float(ent.confidence), 4),
             "suppressed": ent.suppressed,
+            "source": source,
             "page_index": None,
             "bboxes": [],
         }
@@ -777,6 +910,18 @@ def _resolve_tool_kind(pack: dict[str, Any], tool_name: str) -> str:
     return "unknown"
 
 
+def _execute_duckdb_with_tables(
+    sql_query: str,
+    duckdb_seed: dict[str, list[dict[str, Any]]],
+    allowed_sql_tables: list[str],
+) -> dict[str, Any]:
+    return execute_locked_duckdb_sql(
+        sql_query,
+        duckdb_seed,
+        allowed_sql_tables=allowed_sql_tables,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Core Simulation Pipeline (REST + SSE)
 # ---------------------------------------------------------------------------
@@ -810,10 +955,11 @@ async def _run_simulation_pipeline(
     traceparent = _current_traceparent()
     suppressed_types = {t.upper() for t in policy.suppressed_pii_types}
 
-    # Session-level sticky taint propagation (M1c).
+    # Session-level sticky taint propagation (M1c, R2-H2).
     if req.tainted:
         vault.mark_session_tainted(session_id)
-    effective_tainted = bool(req.tainted) or vault.is_session_tainted(session_id)
+    session_tainted = vault.is_session_tainted(session_id)
+    effective_tainted = bool(req.tainted) or session_tainted
 
     requested_tool = req.tool_name
     if not requested_tool:
@@ -826,7 +972,14 @@ async def _run_simulation_pipeline(
     if emit_stage:
         await emit_stage("ingress", "running", {"message": "Escaping literal tokens and masking PII/PHI..."})
 
-    mask_res, masked_args, masked_sql, sql_entities, total_escaped = await bulkheads.run_in_cpu_pool(
+    (
+        mask_res,
+        aligned_text_entities,
+        masked_args,
+        masked_sql,
+        sql_entities,
+        total_escaped,
+    ) = await bulkheads.run_in_cpu_pool(
         _mask_text_args_and_sql,
         req.text,
         dict(req.args),
@@ -837,7 +990,9 @@ async def _run_simulation_pipeline(
         suppressed_types,
         allow_top_sql,
     )
-    spans_serialized = _serialize_entities(mask_res.entities + sql_entities)
+    spans_serialized = _serialize_entities(aligned_text_entities, source="text") + _serialize_entities(
+        sql_entities, source="sql_query"
+    )
 
     if emit_stage:
         await emit_stage(
@@ -905,8 +1060,6 @@ async def _run_simulation_pipeline(
             },
         ) from exc
 
-    # Deterministic / 429 fallback echoes Stage 1 masked_args; only re-scan LIVE_LLM output
-    # while preserving genuine Stage 1 session tokens so they are never double-escaped.
     if proposal.execution_mode == ExecutionMode.LIVE_LLM:
         stage1_live_tokens: set[str] = set(_VAULT_TOKEN_RE.findall(mask_res.masked_text))
         if effective_sql:
@@ -1067,12 +1220,14 @@ async def _run_simulation_pipeline(
         "traceparent": traceparent,
         "session_id": session_id,
         "pack_id": req.pack_id,
+        "session_tainted": session_tainted,
         "execution_mode": proposal.execution_mode.value,
         "confidence_mode": proposal.confidence_mode.value,
         "ingress": {
             "session_id": session_id,
             "pack_id": req.pack_id,
             "tainted": effective_tainted,
+            "session_tainted": session_tainted,
             "escaped_literal_tokens": total_escaped,
             "masked_text": mask_res.masked_text,
             "spans": spans_serialized,
@@ -1117,18 +1272,6 @@ def _schema_type_to_python(schema_type: str | None) -> Any:
         "array": list[Any],
     }
     return mapping.get((schema_type or "string").lower(), str)
-
-
-def _execute_duckdb_with_tables(
-    sql_query: str,
-    duckdb_seed: dict[str, list[dict[str, Any]]],
-    allowed_sql_tables: list[str],
-) -> dict[str, Any]:
-    return execute_locked_duckdb_sql(
-        sql_query,
-        duckdb_seed,
-        allowed_sql_tables=allowed_sql_tables,
-    )
 
 
 def _build_pack_mcp_server(app: FastAPI, pack_id: str, pack: dict[str, Any]) -> FastMCP:
@@ -1180,7 +1323,14 @@ def _build_pack_mcp_server(app: FastAPI, pack_id: str, pack: dict[str, Any]) -> 
                     if isinstance(raw_args.get("sql_query"), str)
                     else None
                 )
-                mask_res, masked_args, masked_sql, _sql_ents, _esc = await bulkheads.run_in_cpu_pool(
+                (
+                    mask_res,
+                    _aligned_text_ents,
+                    masked_args,
+                    masked_sql,
+                    _sql_ents,
+                    _esc,
+                ) = await bulkheads.run_in_cpu_pool(
                     _mask_text_args_and_sql,
                     untrusted_context,
                     raw_args,
@@ -1296,7 +1446,6 @@ def _build_pack_mcp_server(app: FastAPI, pack_id: str, pack: dict[str, Any]) -> 
                         "audit_event": audit_event,
                     }
 
-                # ALLOW branch: execute validated DuckDB SQL or safe pack read/bounded action.
                 result_data: dict[str, Any]
                 if egress_eval.sql_validated and sql_query:
                     try:
@@ -1488,6 +1637,7 @@ def _build_airlock_rest_router() -> APIRouter:
                                 "pack_id": {"type": "string", "default": "fintech"},
                                 "page_index": {"type": "integer", "default": 0, "minimum": 0},
                                 "tainted": {"type": "boolean", "default": True},
+                                "session_id": {"type": "string"},
                                 "pdf_preset": {"type": "string"},
                                 "text": {"type": "string"},
                             },
@@ -1518,37 +1668,45 @@ def _build_airlock_rest_router() -> APIRouter:
         render_only = False
         pdf_bytes: bytes | None = None
         page_index = 0
-        tainted = False
+        tainted_explicit: bool | None = None
         body_session_id: str | None = None
 
         if "multipart/form-data" in content_type:
             form = await request.form()
-            pack_id = str(form.get("pack_id") or "fintech").strip()
-            body_session_id = str(form.get("session_id") or "").strip() or None
             try:
-                page_index = int(str(form.get("page_index") or "0"))
-                if page_index < 0:
-                    raise ValueError("negative page_index")
-            except ValueError as exc:
-                raise HTTPException(
-                    status_code=422,
-                    detail="page_index must be a non-negative integer.",
-                ) from exc
+                pack_id = str(form.get("pack_id") or "fintech").strip()
+                body_session_id = str(form.get("session_id") or "").strip() or None
+                try:
+                    page_index = int(str(form.get("page_index") or "0"))
+                    if page_index < 0:
+                        raise ValueError("negative page_index")
+                except ValueError as exc:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="page_index must be a non-negative integer.",
+                    ) from exc
 
-            tainted_raw = form.get("tainted")
-            if tainted_raw is None:
-                tainted = True
-            else:
-                tainted = str(tainted_raw).strip().lower() in {"1", "true", "yes", "on"}
+                tainted_raw = form.get("tainted")
+                if tainted_raw is None:
+                    tainted_explicit = True
+                else:
+                    tainted_explicit = str(tainted_raw).strip().lower() in {
+                        "1",
+                        "true",
+                        "yes",
+                        "on",
+                    }
 
-            upload = form.get("file")
-            if upload is not None and hasattr(upload, "read"):
-                pdf_bytes = await upload.read()
-            else:
-                preset_val = form.get("pdf_preset")
-                pdf_preset = str(preset_val).strip() if preset_val else None
-                text_val = form.get("text")
-                text = str(text_val) if text_val is not None else None
+                upload = form.get("file")
+                if upload is not None and hasattr(upload, "read"):
+                    pdf_bytes = await upload.read()
+                else:
+                    preset_val = form.get("pdf_preset")
+                    pdf_preset = str(preset_val).strip() if preset_val else None
+                    text_val = form.get("text")
+                    text = str(text_val) if text_val is not None else None
+            finally:
+                await form.close()
         else:
             try:
                 raw_body = await request.json()
@@ -1570,11 +1728,7 @@ def _build_airlock_rest_router() -> APIRouter:
             pdf_cache_id = parsed_req.pdf_cache_id
             render_only = parsed_req.render_only
             page_index = parsed_req.page_index
-            tainted = (
-                parsed_req.tainted
-                if parsed_req.tainted is not None
-                else bool(pdf_preset or pdf_cache_id)
-            )
+            tainted_explicit = parsed_req.tainted
             body_session_id = parsed_req.session_id
 
         pack = _get_pack_or_404(app, pack_id)
@@ -1582,19 +1736,17 @@ def _build_airlock_rest_router() -> APIRouter:
         policy = parse_policy_yaml(str(pack["default_policy_yaml"]))
         suppressed_types = {t.upper() for t in policy.suppressed_pii_types}
 
-        # Sticky session taint whenever untrusted input enters via /ingress (M1c).
-        if tainted:
-            vault.mark_session_tainted(session_id)
-
-        # Fast-path cached single-page re-render for PDF page turns (M7):
-        # skips re-upload, skips ONNX NER, and avoids duplicating INGRESS_PDF audit rows.
+        # R2-M4: Check cached render_only page-turn BEFORE defaulting or applying session taint,
+        # so turning pages on an untainted PDF NEVER taint-poisons a clean session!
         if pdf_cache_id and (render_only or (pdf_bytes is None and not pdf_preset)):
             try:
                 cached = await render_cached_pdf_page(
                     session_id=session_id,
+                    pack_id=pack_id,
                     pdf_cache_id=pdf_cache_id,
                     page_index=page_index,
                     bulkheads=bulkheads,
+                    vault=vault,
                 )
             except PdfIngressError as exc:
                 return JSONResponse(
@@ -1612,7 +1764,8 @@ def _build_airlock_rest_router() -> APIRouter:
                     content={
                         "session_id": session_id,
                         "pack_id": pack_id,
-                        "tainted": tainted,
+                        "tainted": bool(cached["tainted"]),
+                        "session_tainted": vault.is_session_tainted(session_id),
                         "escaped_literal_tokens": cached["escaped_literal_tokens"],
                         "masked_text": cached["masked_text"],
                         "spans": cached["spans"],
@@ -1628,11 +1781,15 @@ def _build_airlock_rest_router() -> APIRouter:
                     content={
                         "code": "PDF_CACHE_MISS",
                         "error_code": "PDF_CACHE_MISS",
-                        "message": "Cached PDF entry expired or evicted; re-upload PDF or re-select preset.",
+                        "message": "Cached PDF entry expired, evicted, or belongs to a different pack.",
                         "detail": "PDF cache miss.",
                     },
                     headers={"X-Airlock-Session": session_id},
                 )
+
+        tainted = tainted_explicit if tainted_explicit is not None else bool(pdf_preset or pdf_bytes)
+        if tainted:
+            vault.mark_session_tainted(session_id)
 
         if pdf_bytes is not None or pdf_preset:
             try:
@@ -1675,9 +1832,10 @@ def _build_airlock_rest_router() -> APIRouter:
                 session_id,
                 suppressed_types,
             )
+            aligned_entities = align_escaped_entities_to_raw(raw_text, mask_res.entities)
             masked_text = mask_res.masked_text
             escaped_count = mask_res.escaped_literal_tokens
-            spans_out = _serialize_entities(mask_res.entities)
+            spans_out = _serialize_entities(aligned_entities, source="text")
             detectors_active = mask_res.detectors_active
             pdf_meta = None
             out_cache_id = None
@@ -1704,6 +1862,7 @@ def _build_airlock_rest_router() -> APIRouter:
                 "session_id": session_id,
                 "pack_id": pack_id,
                 "tainted": tainted,
+                "session_tainted": vault.is_session_tainted(session_id),
                 "escaped_literal_tokens": escaped_count,
                 "masked_text": masked_text,
                 "spans": spans_out,
@@ -1764,8 +1923,6 @@ def _build_airlock_rest_router() -> APIRouter:
         pack = _get_pack_or_404(app, req.pack_id)
         session_id = _resolve_session(request, vault)
 
-        # M9: Only pre-check idempotency key for non-read tools via indexed O(1) DB query
-        # (never falsely 409 read-only tools or scan 500 rows).
         requested_tool = req.tool_name
         if not requested_tool:
             tools = pack.get("mcp_tools") or []
@@ -1907,7 +2064,7 @@ def _build_airlock_rest_router() -> APIRouter:
         item_id: str,
         body: QueueDecisionRequest,
         request: Request,
-        x_reviewer_token: str | None = Header(default=None, alias="X-Reviewer-Token"),
+        x_reviewer_token: str | None = Security(_REVIEWER_TOKEN_SCHEME),
     ) -> JSONResponse:
         expected_token = os.getenv("REVIEWER_TOKEN", "").strip()
         provided_token = (x_reviewer_token or request.headers.get("X-Reviewer-Token") or "").strip()
@@ -1976,7 +2133,6 @@ def _build_airlock_rest_router() -> APIRouter:
         item_session_id = str(item["session_id"])
 
         try:
-            # Verify live session even when args_sanitized contains zero string fields.
             vault.detokenize(
                 item_session_id,
                 "",
@@ -2115,12 +2271,18 @@ def register(app: FastAPI) -> dict[str, Any]:
         application.state.onnx_ner_engine = onnx_engine
         application.state.pii_detector = HybridPiiDetector(onnx_engine=onnx_engine)
 
+        # Register vault eviction callback to purge cached raw PDFs immediately on session expiry (R2-M4).
+        vault: PiiVaultProtocol | None = getattr(application.state, "pii_vault", None)
+        if vault is not None and hasattr(vault, "register_eviction_callback"):
+            vault.register_eviction_callback(evict_cached_pdfs_for_session)
+
         replay_task = start_replay_consumer(application)
         application.state.replay_consumer_task = replay_task
         try:
             yield
         finally:
             await stop_replay_consumer(replay_task)
+            clear_pdf_cache()
 
     app.state.lifespan_hooks.append(_airlock_runtime_lifespan)
 

@@ -23,6 +23,24 @@ CLIENT_IP: ContextVar[str] = ContextVar("CLIENT_IP", default="unknown")
 
 _TRACEPARENT_RE = re.compile(r"^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$")
 _DEFAULT_MAX_UPLOAD_BYTES = 10_485_760  # 10 MiB
+_LOG_SECRET_PATTERNS = (
+    re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b"),
+    re.compile(r"\bAIza[A-Za-z0-9_-]{16,}\b"),
+    re.compile(r"(?i)(Bearer\s+)\S+"),
+    re.compile(r"(?i)(x-(?:goog-api|api|llm)-key[=:\s]+)\S+"),
+)
+
+
+def _scrub_log_message(message: str, llm_key: str | None) -> str:
+    cleaned = message
+    if llm_key:
+        cleaned = cleaned.replace(llm_key, "[REDACTED_SECRET]")
+    for pattern in _LOG_SECRET_PATTERNS:
+        if pattern.groups >= 1:
+            cleaned = pattern.sub(r"\1[REDACTED_SECRET]", cleaned)
+        else:
+            cleaned = pattern.sub("[REDACTED_SECRET]", cleaned)
+    return cleaned
 
 ASGIApp = Callable[
     [
@@ -342,9 +360,7 @@ class EdgeMiddleware:
             except Exception as exc:
                 # Convert unhandled downstream exceptions into JSON 500 INSIDE CORSMiddleware
                 # so browser clients always receive Access-Control-Allow-Origin and traceparent.
-                safe_msg = str(exc)
-                if llm_key:
-                    safe_msg = safe_msg.replace(llm_key, "[REDACTED_SECRET]")
+                safe_msg = _scrub_log_message(str(exc), llm_key)
                 logger.error(
                     "Unhandled %s inside request (traceparent=%s): %s",
                     type(exc).__name__,
