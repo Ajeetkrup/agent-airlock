@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import secrets
 import time
 from pathlib import Path
 from typing import Any
@@ -105,7 +106,7 @@ async def test_simulated_429_falls_back_to_tier0_while_ingress_and_mcp_stay_200(
 
         with monkeypatch.context() as mp:
             mp.setattr(httpx.AsyncClient, "post", _mock_post)
-            t1 = BYOK_LLM_KEY.set("sk-test-429-key-0000")
+            t1 = BYOK_LLM_KEY.set(secrets.token_urlsafe(24))
             t2 = BYOK_LLM_PROVIDER.set("openai")
             t3 = BYOK_LLM_MODEL.set("gpt-4o-mini")
             try:
@@ -573,7 +574,7 @@ async def test_m4_l1_llm_router_gemini_header_model_validation_non_json_and_sem_
                 },
             )
 
-        gemini_secret = "AIzaSyTestSecretKey9876543210"
+        gemini_secret = secrets.token_urlsafe(24)
         with monkeypatch.context() as mp:
             mp.setattr(httpx.AsyncClient, "post", _mock_gemini_post)
             t1 = BYOK_LLM_KEY.set(gemini_secret)
@@ -611,7 +612,7 @@ async def test_m4_l1_llm_router_gemini_header_model_validation_non_json_and_sem_
     ):
         session_id = await mint_session(client)
         cors_origin = "http://localhost:3000"
-        secret_key = "sk-m4-upstream-secret-77777777"
+        secret_key = secrets.token_urlsafe(24)
 
         # 2a) Path-traversal model name rejected with 400.
         trav_resp = await client.post(
@@ -842,7 +843,7 @@ async def test_r2_l3_live_llm_confidence_mode_and_closed_client_returns_502(
         with monkeypatch.context() as mp:
             mp.setattr(httpx.AsyncClient, "post", _mock_openai_no_logprobs)
             t1, t2, t3 = (
-                BYOK_LLM_KEY.set("sk-l3-test-key-0001"),
+                BYOK_LLM_KEY.set(secrets.token_urlsafe(24)),
                 BYOK_LLM_PROVIDER.set("openai"),
                 BYOK_LLM_MODEL.set("gpt-4o-mini"),
             )
@@ -863,7 +864,7 @@ async def test_r2_l3_live_llm_confidence_mode_and_closed_client_returns_502(
         with monkeypatch.context() as mp:
             mp.setattr(httpx.AsyncClient, "post", _mock_openai_with_logprobs)
             t1, t2, t3 = (
-                BYOK_LLM_KEY.set("sk-l3-test-key-0002"),
+                BYOK_LLM_KEY.set(secrets.token_urlsafe(24)),
                 BYOK_LLM_PROVIDER.set("openai"),
                 BYOK_LLM_MODEL.set("gpt-4o-mini"),
             )
@@ -884,7 +885,7 @@ async def test_r2_l3_live_llm_confidence_mode_and_closed_client_returns_502(
         with monkeypatch.context() as mp:
             mp.setattr(httpx.AsyncClient, "post", _mock_gemini_no_logprobs)
             t1, t2, t3 = (
-                BYOK_LLM_KEY.set("AIzaSyTestL3Key0003"),
+                BYOK_LLM_KEY.set(secrets.token_urlsafe(24)),
                 BYOK_LLM_PROVIDER.set("gemini"),
                 BYOK_LLM_MODEL.set("gemini-2.0-flash"),
             )
@@ -916,7 +917,7 @@ async def test_r2_l3_live_llm_confidence_mode_and_closed_client_returns_502(
         app.state.llm_router._client = closed_client
         app.state.llm_router._owns_client = False
 
-        secret = "sk-closed-client-secret-999999"
+        secret = secrets.token_urlsafe(24)
         resp = await client.post(
             "/v1/airlock/simulate",
             json={

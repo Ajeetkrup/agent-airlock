@@ -10,3 +10,14 @@ backend/data/
 **/*.pyo
 *.db*
 .env*
+**/.env*
+**/.vercel/
+**/.netlify/
+**/.wrangler/
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/*.log
+**/*.sqlite*
+**/*.db*

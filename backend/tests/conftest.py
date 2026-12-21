@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -14,7 +15,7 @@ import pytest
 BACKEND_ROOT = Path(__file__).resolve().parent.parent
 NER_MODEL_DIR = BACKEND_ROOT / "models" / "ner"
 INJECTION_MODEL_DIR = BACKEND_ROOT / "models" / "injection"
-TEST_REVIEWER_TOKEN = "test-reviewer-token-99"
+TEST_REVIEWER_TOKEN = secrets.token_urlsafe(24)
 
 
 def make_split_span_pdf() -> bytes:
@@ -192,8 +193,8 @@ def make_encrypted_pdf() -> bytes:
         page.insert_text((72, 72), "Password protected document content.", fontname="helv", fontsize=11)
         return doc.tobytes(
             encryption=pymupdf.PDF_ENCRYPT_AES_256,
-            user_pw="user-secret-pw",
-            owner_pw="owner-secret-pw",
+            user_pw=secrets.token_urlsafe(24),
+            owner_pw=secrets.token_urlsafe(24),
         )
     finally:
         doc.close()

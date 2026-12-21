@@ -22,8 +22,20 @@ apps/playground/out/
 
 # Environment & secrets
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
+.vercel/
+.netlify/
+.wrangler/
+*.pem
+*.key
+*.p12
+*.pfx
+*.log
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
 
 # OS / editor artifacts
 .DS_Store

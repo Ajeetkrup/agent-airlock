@@ -269,7 +269,6 @@ export function ApprovalQueue({
         <fieldset disabled={busy} className="pad stack">
           <Secret id="review-token" label="Reviewer token" value={reviewerToken} onChange={onReviewerTokenChange}
             placeholder="Enter the server’s reviewer token"/>
-          <div><Button className="link" title="Fill in the sample reviewer token from the local setup guide" onClick={() => onReviewerTokenChange("dev-reviewer-token")}>Use local demo token</Button></div>
           <label className="field">Reviewer ID<input value={reviewerId} maxLength={128} onChange={e => onReviewerIdChange(e.target.value)}/></label>
           <label className="field">Reason for the next decision
             <textarea rows={3} maxLength={500} placeholder="Optional. Leave out private details." value={reason} onChange={e => setReason(e.target.value)}/>

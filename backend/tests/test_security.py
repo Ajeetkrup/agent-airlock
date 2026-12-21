@@ -8,6 +8,7 @@ import contextlib
 import gc
 import json
 import re
+import secrets
 import sqlite3
 import warnings
 from collections.abc import AsyncIterator
@@ -266,8 +267,8 @@ async def test_duplicate_x_llm_key_stripped_never_persisted_and_absent_from_repl
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Duplicate X-LLM-Key headers are stripped from ASGI scope, never persisted, and absent in replay."""
-    secret_1 = "sk-live-secret-primary-987654321"
-    secret_2 = "sk-live-secret-duplicate-123456789"
+    secret_1 = secrets.token_urlsafe(24)
+    secret_2 = secrets.token_urlsafe(24)
 
     observed_downstream_headers: list[tuple[bytes, bytes]] = []
     observed_ctx_key: str | None = None

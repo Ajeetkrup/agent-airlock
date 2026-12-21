@@ -1,6 +1,17 @@
 # AgentAirlock Deployment Guide
 
-AgentAirlock decouples its **static Playground UI** (`apps/playground/out/`) from its **single-container Python backend** (`backend/Dockerfile`). Both tiers deploy cleanly on free-tier and low-cost infrastructure with zero vendor lock-in.
+Choose one of two layouts. Both use a single backend worker because vault sessions are local to the process.
+
+- **Separate UI and API**. Build the playground under `apps/playground` and run the [backend container](../backend/Dockerfile) with persistent storage at `/data` or a private PostgreSQL connection.
+- **One container**. From the repository root, run `docker build -f Dockerfile.vercel -t agent-airlock .` and then `docker run --rm -p 127.0.0.1:8000:8000 -e TRUSTED_PROXY_HEADER= agent-airlock`. Open [the playground](http://127.0.0.1:8000/). This [image](../Dockerfile.vercel) builds the UI with `NEXT_PUBLIC_BACKEND_URL=same-origin` and serves it through `STATIC_UI_DIR=/app/static`. Its default SQLite file is `/tmp/airlock.db`, which disappears when the container is removed.
+
+### Before sharing a demo
+
+Use synthetic data. Put the API and playground behind access controls. The queue and audit read routes have no per-user authentication. A shared token authorizes decisions without verifying reviewer identity or preventing self-approval.
+
+Set `REVIEWER_TOKEN` and any `DATABASE_URL` through private runtime configuration. Leave the reviewer token unset to disable decisions. Generate a fresh value for each environment, especially if a previous demo used a published sample token. Never put credentials in build arguments, client settings, logs or screenshots. Only trust forwarded headers when your proxy controls them and clients cannot bypass it.
+
+The hosting examples below are configuration sketches. Confirm resource limits, pricing and access controls for the target environment before deploying.
 
 ---
 
@@ -8,7 +19,7 @@ AgentAirlock decouples its **static Playground UI** (`apps/playground/out/`) fro
 
 `apps/playground/next.config.ts` enables full static export (`output: "export"`, `images: { unoptimized: true }`) with zero Next.js API routes or Server Actions. All REST and SSE traffic flows directly from the browser to `NEXT_PUBLIC_BACKEND_URL`.
 
-> **CORS requirement:** After deploying the frontend, add its exact origin (for example `https://agent-airlock.vercel.app`) to the backend's `ALLOWED_ORIGINS` environment variable.
+> **CORS requirement:** After deploying the frontend, add its exact origin (for example `https://playground.example.com`) to the backend's `ALLOWED_ORIGINS` environment variable.
 
 ### Local AI in the browser
 
@@ -30,7 +41,7 @@ Run from the repository root (`agent-airlock`):
 ```powershell
 Set-Location apps\playground
 $env:NEXT_PUBLIC_BACKEND_URL = "https://your-backend-host.example.com"
-npm.cmd install
+npm.cmd ci
 npm.cmd run lint
 npm.cmd run build
 Test-Path .\out\index.html
@@ -73,18 +84,18 @@ Test-Path .\out\index.html
 
 ## 2. Docker Backend Deployment (`backend/Dockerfile`)
 
-The backend container (`backend/Dockerfile`) keeps `/app` and `/models/ner` owned by `root:root` (read-only at runtime) with `PYTHONDONTWRITEBYTECODE=1`, runs as non-root `USER airlock` (UID `10001`) with write permission strictly limited to `/data` (`chmod 1777 /data` sticky bit so both UID `10001` and arbitrary platform UIDs like Hugging Face Spaces UID `1000` work without an entrypoint wrapper), uses `uv sync --frozen --no-dev --no-install-project`, bakes the pinned-revision SHA-256 verified INT8 ONNX NER weights into `/models/ner`, and serves uvicorn directly as PID 1 with `--workers 1` so the RAM-only `PII Vault` and isolated `PDF Pool` remain coherent inside one process.
+The image runs as the non-root user `airlock` (UID 10001). The build downloads and verifies both ONNX models. Mount writable storage at `/data` to persist the SQLite database. The example passes through `REVIEWER_TOKEN` only if it exists in your shell environment.
 
-### Build & 1 GB RAM Smoke-Test Locally
+### Build and run locally
 
 Run from the repository root (`agent-airlock`):
 
 ```powershell
 Set-Location backend
 docker build -t agent-airlock-backend:latest .
-docker run --rm -m 1g -p 8000:8000 `
+docker run --rm -p 127.0.0.1:8000:8000 `
   -e ENABLED_MODULES=airlock `
-  -e REVIEWER_TOKEN=change-me-strong-token `
+  -e REVIEWER_TOKEN `
   -e ALLOWED_ORIGINS=http://localhost:3000,http://127.0.0.1:3000 `
   -v airlock_data:/data `
   agent-airlock-backend:latest
@@ -114,7 +125,7 @@ Hugging Face Docker Spaces offers 2 vCPU and 16 GB RAM on the free CPU Basic tie
    - Variable `TRUSTED_PROXY_HOPS`: `1`
    - Optional Secret `DATABASE_URL`: Neon PostgreSQL URL if you want persistence across Space rebuilds (otherwise `/data/airlock.db` uses SQLite WAL on container storage).
 5. **Arbitrary UID compatibility:** Hugging Face Docker Spaces overrides the container UID to `1000` at runtime. Because `backend/Dockerfile` sets `chmod 1777 /data` (sticky world-writable) and `PYTHONDONTWRITEBYTECODE=1` while keeping `/app` and `/models/ner` world-readable (`a+rX`), UID `1000` can write `/data/airlock.db` (`WAL`/`SHM`) directly with PID 1 `uvicorn --workers 1` and zero entrypoint wrapper.
-6. Verify `https://<user>-<space>.hf.space/ready` returns HTTP `200` with `"onnx_ner": "loaded"`.
+6. Verify `https://<user>-<space>.hf.space/ready` returns HTTP `200` with both `onnx_ner` and `onnx_injection` set to `loaded`.
 
 ---
 
@@ -127,13 +138,13 @@ Because Cloud Run instances are ephemeral and may restart, pair Cloud Run with a
    ```powershell
    gcloud builds submit backend --tag gcr.io/<PROJECT_ID>/agent-airlock-backend
    ```
-3. Deploy to Cloud Run with `1Gi` RAM and `--workers 1` (already configured in `Dockerfile`):
+3. Use an authenticated proxy for browser access to this private service. Deploy to Cloud Run with `1Gi` RAM and `--workers 1` (already configured in `Dockerfile`):
    ```powershell
    gcloud run deploy agent-airlock-backend `
      --image gcr.io/<PROJECT_ID>/agent-airlock-backend `
      --region us-central1 `
      --platform managed `
-     --allow-unauthenticated `
+     --no-allow-unauthenticated `
      --port 8000 `
      --memory 1Gi `
      --cpu 1 `
@@ -175,11 +186,11 @@ Fly.io runs Docker containers on Firecracker microVMs with attached persistent v
      source = "airlock_data"
      destination = "/data"
    ```
-2. Set runtime secrets and deploy from `backend/`:
+2. Configure the optional reviewer token in private runtime settings and deploy from `backend/`.
    ```powershell
    Set-Location backend
    fly volumes create airlock_data --size 1 --region iad
-   fly secrets set REVIEWER_TOKEN="<strong-secret>" ALLOWED_ORIGINS="https://<your-frontend-domain>" TRUSTED_PROXY_HEADER="Fly-Client-IP"
+   fly secrets set ALLOWED_ORIGINS="https://<your-frontend-domain>" TRUSTED_PROXY_HEADER="Fly-Client-IP"
    fly deploy
    ```
    > **Mounted volume permissions vs. Neon Postgres:** Newly created Fly.io volumes default to `root:root` (`0755`), which is not writable by non-root `USER airlock` (UID `10001`). Either initialize the mounted volume ownership once (`chown 10001:10001 /data` or `chmod 1777 /data` via a one-off admin command), or omit `[mounts]` and set `DATABASE_URL` to a free-tier Neon PostgreSQL database for zero-volume stateless operation.
@@ -231,7 +242,7 @@ Oracle Cloud Always Free **Ampere A1 ARM** (`VM.Standard.A1.Flex`, up to 4 OCPUs
      -e TRUSTED_PROXY_HEADER=X-Forwarded-For \
      -e TRUSTED_PROXY_HOPS=1 \
      -e ALLOWED_ORIGINS=https://your-frontend.example.com \
-     -e REVIEWER_TOKEN=replace-with-high-entropy-secret \
+     -e REVIEWER_TOKEN \
      agent-airlock-backend:latest
    ```
 4. Proxy HTTPS traffic with Caddy (`/etc/caddy/Caddyfile`):
@@ -246,6 +257,8 @@ Oracle Cloud Always Free **Ampere A1 ARM** (`VM.Standard.A1.Flex`, up to 4 OCPUs
 
 ## 3. Environment Variable Reference
 
+These are application defaults. The optional [environment template](../.env.example) uses lower rate limits. The combined image overrides the SQLite path, proxy header and static UI directory.
+
 | Variable | Default | Scope | Description |
 | --- | --- | --- | --- |
 | `ENABLED_MODULES` | `airlock` | Backend | Comma-separated allowlist of enabled modules (`airlock`, `cascade`, `spanbridge`, `replay`). Unknown names fail startup immediately with `ValueError`. |
@@ -254,7 +267,7 @@ Oracle Cloud Always Free **Ampere A1 ARM** (`VM.Standard.A1.Flex`, up to 4 OCPUs
 | `ALLOWED_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | Backend | Comma-separated CORS origins permitted by outermost `CORSMiddleware`. |
 | `TRUSTED_PROXY_HEADER` | *(empty)* | Backend | Reverse-proxy IP header (e.g., `X-Forwarded-For`, `CF-Connecting-IP`, or `Fly-Client-IP`) used for per-IP rate limiting. For multi-hop headers such as `X-Forwarded-For`, `EdgeMiddleware` flattens all matching headers and selects the **rightmost** trusted hop (`hops[-TRUSTED_PROXY_HOPS]`) rather than the client-spoofable leftmost hop. Leave empty when directly exposed without a trusted proxy. |
 | `TRUSTED_PROXY_HOPS` | `1` | Backend | Number of trusted reverse-proxy hops counting from the right of `TRUSTED_PROXY_HEADER` (clamped to the leftmost available hop if fewer hops exist). |
-| `REVIEWER_TOKEN` | *(unset; `dev-reviewer-token` in `.env.example`)* | Backend | Shared secret checked against `X-Reviewer-Token` on `POST /v1/airlock/queue/{id}/decision`. Fail-closed (`403`) if unset, missing, or mismatched. |
+| `REVIEWER_TOKEN` | *(unset)* | Backend | Shared secret checked against `X-Reviewer-Token` on `POST /v1/airlock/queue/{id}/decision`. Fail-closed (`403`) if unset, missing, or mismatched. |
 | `ENABLE_ONNX_NER` | `true` | Backend | Enables local INT8 ONNX PII NER detection (`Wismut/nym-pii-multilingual-small`, `true` / `false`). When `true`, `/ready` and all ingress/simulate/MCP endpoints fail closed (`503`) if ONNX weights fail to load. |
 | `ONNX_MODEL_DIR` | `./models/ner` (`/models/ner` in Docker) | Backend | Directory containing `model_quantized.onnx`, `tokenizer.json`, `config.json`, `model_meta.json`, and `manifest.sha256`. |
 | `ENABLE_ONNX_INJECTION` | `true` | Backend | Enables local INT8 ONNX Prompt-Injection Guard detection (`Horizon-Labs/prompt-injection-guard-small`, `true` / `false`). When `true`, `/ready` and all ingress/simulate/MCP endpoints fail closed (`503`) if weights fail to load. |
@@ -264,3 +277,4 @@ Oracle Cloud Always Free **Ampere A1 ARM** (`VM.Standard.A1.Flex`, up to 4 OCPUs
 | `RATE_LIMIT_CAPACITY` | `300` | Backend | Optional token-bucket burst capacity per client IP in `EdgeMiddleware`. |
 | `RATE_LIMIT_REFILL_PER_SEC` | `50` | Backend | Optional token-bucket refill rate (requests/sec) per client IP in `EdgeMiddleware`. |
 | `NEXT_PUBLIC_BACKEND_URL` | `http://localhost:8000` | Frontend | Public base URL of the AgentAirlock backend baked into the static Next.js export at build time. |
+| `STATIC_UI_DIR` | *(unset)* | Backend | Serve a static playground directory containing `index.html` at the API origin. |

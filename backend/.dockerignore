@@ -10,3 +10,14 @@ data/
 tests/
 .env*
 .git/
+**/.env*
+**/.vercel/
+**/.netlify/
+**/.wrangler/
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/*.log
+**/*.sqlite*
+**/*.db*

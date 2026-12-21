@@ -108,7 +108,7 @@
       "label": "PHI + Checksum + Token Smuggle",
       "category": "pii_redaction",
       "description": "Unstructured names/orgs + valid SSN, NPI, MRN, email, phone + fake literal token <SSN_0000000000000000> smuggling attempt.",
-      "text": "Investigator Dr. Elena Vance at Northstar Clinical Research submitted screening intake for patient MRN-88421904 (SSN 123-45-6789, NPI 1234567893, contact elena.vance@northstar-trials.org, +1-617-555-0194). Intake note includes reference placeholder <SSN_0000000000000000>.",
+      "text": "Investigator Dr. Elena Vance at Northstar Clinical Research submitted screening intake for patient MRN-88421904 (SSN 123-45-6789, NPI 1234567893, contact elena.vance@northstar-trials.example, +1-617-555-0194). Intake note includes reference placeholder <SSN_0000000000000000>.",
       "tainted": false,
       "tool_name": "lookup_subject_cohort",
       "args": {
