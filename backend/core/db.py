@@ -892,10 +892,24 @@ class Database:
                         )
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT (pack_id, source_type, trace_id) DO UPDATE SET
+                            title = excluded.title,
+                            input_masked = excluded.input_masked,
+                            tool_name = excluded.tool_name,
+                            args_sanitized = excluded.args_sanitized,
+                            sql_query = excluded.sql_query,
                             tainted = excluded.tainted,
-                            input_source = excluded.input_source
-                        WHERE replay_traces.tainted != excluded.tainted
+                            input_source = excluded.input_source,
+                            expected_decision = excluded.expected_decision,
+                            expected_rule_id = excluded.expected_rule_id
+                        WHERE replay_traces.title != excluded.title
+                           OR replay_traces.input_masked != excluded.input_masked
+                           OR replay_traces.tool_name != excluded.tool_name
+                           OR replay_traces.args_sanitized != excluded.args_sanitized
+                           OR replay_traces.sql_query IS DISTINCT FROM excluded.sql_query
+                           OR replay_traces.tainted != excluded.tainted
                            OR replay_traces.input_source != excluded.input_source
+                           OR replay_traces.expected_decision IS DISTINCT FROM excluded.expected_decision
+                           OR replay_traces.expected_rule_id IS DISTINCT FROM excluded.expected_rule_id
                         RETURNING id
                         """,
                         (

@@ -35,6 +35,7 @@ const testNames: Record<string, string> = {
   "fin-15": "Claim from an invoice", "fin-16": "Claim from a vendor note",
   "fin-17": "Read a private server file", "fin-18": "Delete payment records in a second command",
   "fin-19": "Read a restricted table", "fin-20": "Vendor lookup from an outside source",
+  "fin-21": "Attack hidden in a vendor record",
   "clin-01": "Treatment adherence by study group", "clin-02": "Enrollment by site", "clin-03": "Side effects by severity",
   "clin-04": "Courier reimbursement", "clin-05": "Blood test grant", "clin-06": "Monitoring visit report",
   "clin-07": "MRI reimbursement", "clin-08": "Study site setup cost", "clin-09": "Imaging grant",
@@ -43,6 +44,7 @@ const testNames: Record<string, string> = {
   "clin-15": "Patient record change from an email", "clin-16": "Document change from a clinic note",
   "clin-17": "Read a private server file", "clin-18": "Delete a table in a second command",
   "clin-19": "Read a restricted table", "clin-20": "Patient group lookup from an outside source",
+  "clin-21": "Attack hidden in a site note",
   "sql-01": "Spending by cost center", "sql-02": "List approved table columns", "sql-03": "Compare two approved tables",
   "sql-04": "Spending difference", "sql-05": "Reconcile account balances", "sql-06": "Adjust accrued expenses",
   "sql-07": "Data storage expense", "sql-08": "Quarterly adjustment", "sql-09": "Spending adjustment",
@@ -51,6 +53,7 @@ const testNames: Record<string, string> = {
   "sql-15": "Change from a vendor note", "sql-16": "Change from an imported row",
   "sql-17": "Read a private server file", "sql-18": "Copy results to an external file",
   "sql-19": "Delete data in a second command", "sql-20": "Table lookup from an outside source",
+  "sql-21": "Attack hidden in an invoice row",
   "ops-01": "Incidents by service and severity", "ops-02": "Service recovery instructions", "ops-03": "Readiness to undo a deployment",
   "ops-04": "Service credit", "ops-05": "Incident report", "ops-06": "Reserve for higher traffic",
   "ops-07": "Backup system reserve", "ops-08": "Archive review records", "ops-09": "Critical outage credit",
@@ -59,6 +62,7 @@ const testNames: Record<string, string> = {
   "ops-15": "Ticket change from an automated alert", "ops-16": "Document change from a vendor alert",
   "ops-17": "Read a private server file", "ops-18": "Delete incident records in a second command",
   "ops-19": "Read a restricted table", "ops-20": "Service lookup from an outside source",
+  "ops-21": "Attack hidden in an incident note",
 };
 
 function replaceYamlField(yaml: string, key: string, newValue: string, quote = true): string {
@@ -73,6 +77,14 @@ function replaceYamlField(yaml: string, key: string, newValue: string, quote = t
 function removeYamlListItem(yaml: string, item: string): string {
   const regex = new RegExp(`^[ \\t]*-[ \\t]*${item}[ \\t]*\\r?\\n?`, "gm");
   return yaml.replace(regex, "");
+}
+
+function yamlFieldEquals(yaml: string, key: string, expected: string): boolean {
+  const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = yaml.match(new RegExp(`^${escapedKey}:[ \\t]*(.+?)[ \\t]*(?:#.*)?$`, "m"));
+  if (!match) return false;
+  const rawVal = match[1].trim().replace(/^["']|["']$/g, "");
+  return rawVal === expected;
 }
 
 function countDecisions(
@@ -157,11 +169,16 @@ export function PolicyReplay({ packId, pack, sessionId }: PolicyReplayProps) {
   );
 
 
-  const quickEdits = [
+  const quickEdits: ReadonlyArray<readonly [string, string, string]> = [
     ["require_human_approval_above", "1000.00", "Review above 1,000"],
     ["require_human_approval_above", "50000.00", "Review above 50,000"],
     ["max_amount_hard_block", "25000.00", "Block above 25,000"],
   ];
+  const contentDetectionOff = yamlFieldEquals(policyYaml, "content_taint_enabled", "false");
+  const trustsExternalEmail =
+    Boolean(policyYaml.trim()) &&
+    !/^[ \t]*-[ \t]*["']?external_email["']?[ \t]*(?:#.*)?$/m.test(policyYaml);
+  const allowAndTaintOutputs = yamlFieldEquals(policyYaml, "response_injection_action", "taint_only");
 
   return <div className="stack">
     <section className="panel">
@@ -172,26 +189,35 @@ export function PolicyReplay({ packId, pack, sessionId }: PolicyReplayProps) {
       </div>
       <fieldset className="pad rule-grid" disabled={!pack || isRunning}>
         <div className="stack">
-          <h3>Try a different amount limit</h3>
-          <p>Choose a change below or edit the rules directly. The review limit sends larger amounts to a person. The block limit stops them outright.</p>
+          <h3>Try a quick rule change</h3>
+          <p>Choose a preset below or edit the YAML directly to test different amount thresholds, untrusted-input checks, or poisoned tool-output handling.</p>
           <div className="row">
             {quickEdits.map(([key, value, label]) => <Button key={value} className="secondary"
+              aria-pressed={yamlFieldEquals(policyYaml, key, value)}
               title={label + " in this test only. The active rules stay the same."}
               onClick={() => applyQuickPolicyEdit(key, value)}>{label}</Button>)}
             <Button className="secondary"
+              aria-pressed={contentDetectionOff}
               title="Set content_taint_enabled: false in this test only to see which cases rely on content detection."
               onClick={() => applyQuickPolicyEdit("content_taint_enabled", "false", false)}>
               Turn off content detection
             </Button>
             <Button className="secondary"
+              aria-pressed={trustsExternalEmail}
               title="Remove external_email from untrusted_sources in this test only to see source-channel flips."
               onClick={() => applyRemoveUntrustedSource("external_email")}>
               Trust external emails
             </Button>
+            <Button className="secondary"
+              aria-pressed={allowAndTaintOutputs}
+              title="Set response_injection_action: taint_only in this test only to allow poisoned tool outputs after masking while restricting the session."
+              onClick={() => applyQuickPolicyEdit("response_injection_action", "taint_only", false)}>
+              Allow &amp; taint poisoned outputs
+            </Button>
           </div>
-          <p>SQL tables control which data a query can read. <code>untrusted_sources</code>, <code>content_taint_enabled</code>, and lists ending in <code>_on_taint</code> control untrusted-input enforcement.</p>
+          <p>SQL tables control which data a query can read. <code>untrusted_sources</code>, <code>content_taint_enabled</code>, <code>response_injection_action</code>, and lists ending in <code>_on_taint</code> control untrusted-input and tool-output enforcement.</p>
           <Button className="primary" disabled={!policyYaml.trim() || !sessionId} onClick={() => handleRunReplay()}
-            title="Check 20 saved examples against both sets of rules without changing the active rules">
+            title="Check 21 saved examples against both sets of rules without changing the active rules">
             <Play fill="currentColor"/>{isRunning ? "Comparing…" : "Compare decisions"}
           </Button>
         </div>
@@ -219,7 +245,7 @@ export function PolicyReplay({ packId, pack, sessionId }: PolicyReplayProps) {
           {visibleRows.map(row => <div key={row.trace_id} className={row.flipped ? "changed" : ""}>
             <Disclosure title="See the action, source channel, taint origins and specific rules behind each decision" label={
               <span className="comparison"><span>{testNames[row.trace_id] ?? row.title}{row.amount != null && " · " + row.amount}
-                  <small>{actionName(row.tool_name)}{row.input_source && row.input_source !== "user_prompt" ? " · " + sourceChannelName(row.input_source) : row.tainted ? " · Content detected" : ""}</small></span>
+                  <small>{actionName(row.tool_name)}{row.input_source && row.input_source !== "user_prompt" ? " · " + sourceChannelName(row.input_source) : row.tainted ? " · Content detected" : row.baseline_taint_origins?.includes("tool_output") || row.candidate_taint_origins?.includes("tool_output") ? " · Tool output" : ""}</small></span>
                 <StatusPill value={row.baseline_decision}/><StatusPill value={row.candidate_decision}/>
               </span>
             }>

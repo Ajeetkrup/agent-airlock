@@ -16,5 +16,12 @@ export function StatusPill({ value }: { value: string }) {
 }
 
 export function DetectorBadge({ detector }: { detector: string }) {
-  return <span title={detector}>{/onnx|ner/i.test(detector) ? "Name detector" : "Pattern check"}</span>;
+  const label = /deterministic_injection|injection_rule/i.test(detector)
+    ? "Injection rules"
+    : /prompt|injection/i.test(detector)
+      ? "Injection guard"
+      : /onnx|ner/i.test(detector)
+        ? "Name detector"
+        : "Pattern check";
+  return <span title={detector}>{label}</span>;
 }

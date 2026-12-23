@@ -412,7 +412,7 @@ async def test_policy_replay_preserves_baselines_and_flips_on_content_and_source
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """All 4 packs match exact 20-trace baselines with live ONNX, and flip deterministically on taint policy edits."""
+    """All 4 packs match exact 21-trace baselines with live ONNX, and flip deterministically on taint policy edits."""
     assert (INJECTION_MODEL_DIR / "model_quantized.onnx").is_file()
 
     async with open_airlock_client(
@@ -423,14 +423,16 @@ async def test_policy_replay_preserves_baselines_and_flips_on_content_and_source
     ) as (app, client, _db_path):
         packs = app.state.packs
         for pack_id, pack in packs.items():
-            # 1) Baseline YAML vs Baseline YAML -> 0 flips and all 20 traces match expected_decision/rule_id!
+            assert len(pack["red_team_presets"]) == 7
+            assert len(pack["curated_traces"]) == 21
+            # 1) Baseline YAML vs Baseline YAML -> 0 flips and all 21 traces match expected_decision/rule_id!
             base_resp = await client.post(
                 "/v1/airlock/replay",
                 json={"pack_id": pack_id, "policy_yaml": pack["default_policy_yaml"]},
             )
             assert base_resp.status_code == 200, base_resp.text
             base_data = base_resp.json()
-            assert base_data["total_curated"] == 20
+            assert base_data["total_curated"] == 21
             assert base_data["flips_count"] == 0
 
             expected_by_id = {t["trace_id"]: t for t in pack["curated_traces"]}

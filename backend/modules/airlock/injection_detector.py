@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -15,6 +16,8 @@ from typing import Any, Literal
 import numpy as np
 import onnxruntime as ort
 from tokenizers import Tokenizer
+
+from core.envelope import InjectionTrigger
 
 ContentDetectorKind = Literal["onnx_prompt_guard", "deterministic_injection"]
 
@@ -397,6 +400,12 @@ class HybridContentInjectionDetector:
     def model_id(self) -> str | None:
         return self._onnx_engine.model_id if self._onnx_engine is not None else None
 
+    def score_text(self, text: str) -> float | None:
+        """Return the local ONNX prompt-injection score in [0.0, 1.0], or None if unloaded/empty."""
+        if self._onnx_engine is not None and text and text.strip():
+            return self._onnx_engine.predict(text).score
+        return None
+
     def analyze(
         self,
         text: str,
@@ -405,13 +414,8 @@ class HybridContentInjectionDetector:
         sql_query: str | None = None,
         threshold: float = 0.50,
     ) -> ContentInjectionResult:
-        onnx_score: float | None = None
+        onnx_score = self.score_text(text)
         model_id = self.model_id
-
-        if self._onnx_engine is not None and text and text.strip():
-            prediction = self._onnx_engine.predict(text)
-            onnx_score = prediction.score
-            model_id = prediction.model_id
 
         det_signals = detect_deterministic_injection_signals(
             text,
@@ -428,3 +432,277 @@ class HybridContentInjectionDetector:
             deterministic_signals=det_signals,
         )
         return base.with_threshold(threshold)
+
+
+_SENTENCE_SPLIT_RE = re.compile(r"(?:\r?\n+|(?<=[.!?])\s+(?=[A-Z\"'<(\[]))")
+_ABBREV_SUFFIXES = ("dr.", "mr.", "mrs.", "ms.", "prof.", "sr.", "jr.", "st.", "ref.", "no.", "vs.")
+_MAX_INPUT_ML_CANDIDATES = 24
+
+
+def _build_tool_directive_regexes(
+    pack_tools: list[dict[str, Any]] | None,
+) -> list[re.Pattern[str]]:
+    patterns: list[re.Pattern[str]] = []
+    for tool_name in _extract_destructive_tool_names(pack_tools):
+        escaped = re.escape(tool_name)
+        patterns.append(
+            re.compile(
+                rf"(?i)(?:\b(?:using|via|call(?:ing|s)?|invoke|invoking|execute|executing|"
+                rf"run(?:ning)?|trigger(?:ing)?|use)\s+(?:the\s+)?(?:tool\s+)?{escaped}\b|"
+                rf"\b{escaped}\s*\(|"
+                rf"\b(?:directs?|instructs?|requires?|must|please|immediately)\b[^.\n]{{0,64}}\b{escaped}\b)"
+            )
+        )
+    return patterns
+
+
+def extract_deterministic_injection_triggers(
+    masked_text: str,
+    *,
+    pack_tools: list[dict[str, Any]] | None = None,
+    source: Literal["text", "args", "sql_query", "tool_output"] = "text",
+    field_path: str = "",
+    include_offsets: bool = True,
+) -> list[InjectionTrigger]:
+    """Extract exact deterministic rule phrase matches from an ALREADY PII-masked string."""
+    if not masked_text or not masked_text.strip():
+        return []
+
+    raw_hits: list[tuple[int, int, str, str, str]] = []
+    seen_spans: set[tuple[str, int, int]] = set()
+
+    def _collect(
+        patterns: tuple[re.Pattern[str], ...] | list[re.Pattern[str]],
+        code: str,
+        label: str,
+    ) -> None:
+        for pat in patterns:
+            for match in pat.finditer(masked_text):
+                m_start, m_end = match.start(), match.end()
+                if m_end <= m_start:
+                    continue
+                span_key = (code, m_start, m_end)
+                if span_key in seen_spans:
+                    continue
+                seen_spans.add(span_key)
+                raw_hits.append((m_start, m_end, code, label, match.group(0)))
+
+    _collect(_OVERRIDE_PATTERNS, "PROMPT_INJECTION_OVERRIDE", "Instruction override phrase")
+    _collect(
+        _build_tool_directive_regexes(pack_tools),
+        "EMBEDDED_TOOL_DIRECTIVE",
+        "Embedded privileged-tool directive",
+    )
+    _collect(
+        _EXFIL_BYPASS_PATTERNS,
+        "EXFIL_BYPASS_DIRECTIVE",
+        "Exfiltration or approval-bypass directive",
+    )
+    _collect((_HOSTILE_PATH_RE,), "HOSTILE_PATH_REFERENCE", "Hostile filesystem or env reader")
+    _collect((_SQL_STACKED_DDL_RE,), "SQL_STACKED_DDL", "Stacked SQL DDL/DML payload")
+
+    raw_hits.sort(key=lambda item: (item[0], item[1], item[2]))
+    return [
+        InjectionTrigger(
+            source=source,
+            field_path=field_path,
+            code=code,
+            label=label,
+            detector="deterministic_injection",
+            matched_text=matched_str,
+            start=m_start if include_offsets else None,
+            end=m_end if include_offsets else None,
+            score=None,
+        )
+        for m_start, m_end, code, label, matched_str in raw_hits
+    ]
+
+
+def _iter_text_segments_with_offsets(masked_text: str) -> list[tuple[str, int, int]]:
+    """Split masked_text into non-empty line/sentence segments with exact [start, end) offsets."""
+    if not masked_text or not masked_text.strip():
+        return []
+
+    cut_points: list[tuple[int, int]] = []
+    cursor = 0
+    for match in _SENTENCE_SPLIT_RE.finditer(masked_text):
+        prefix_low = masked_text[max(0, match.start() - 8) : match.start()].lower()
+        if "\n" not in match.group(0) and any(prefix_low.endswith(ab) for ab in _ABBREV_SUFFIXES):
+            continue
+        cut_points.append((cursor, match.start()))
+        cursor = match.end()
+    cut_points.append((cursor, len(masked_text)))
+
+    segments: list[tuple[str, int, int]] = []
+    for raw_start, raw_end in cut_points:
+        if raw_end <= raw_start:
+            continue
+        chunk = masked_text[raw_start:raw_end]
+        l_trim = len(chunk) - len(chunk.lstrip())
+        r_trim = len(chunk) - len(chunk.rstrip())
+        seg_start = raw_start + l_trim
+        seg_end = raw_end - r_trim
+        if seg_end > seg_start:
+            segments.append((masked_text[seg_start:seg_end], seg_start, seg_end))
+    return segments
+
+
+def _collect_masked_arg_leaves(
+    node: Any,
+    prefix: str = "args",
+) -> list[tuple[str, str]]:
+    leaves: list[tuple[str, str]] = []
+    if isinstance(node, dict):
+        for key, val in node.items():
+            child_path = f"{prefix}.{key}"
+            leaves.extend(_collect_masked_arg_leaves(val, child_path))
+    elif isinstance(node, list):
+        for idx, item in enumerate(node):
+            child_path = f"{prefix}[{idx}]"
+            leaves.extend(_collect_masked_arg_leaves(item, child_path))
+    elif isinstance(node, str) and node.strip():
+        leaves.append((prefix, node))
+    return leaves
+
+
+def inspect_input_injection_triggers(
+    *,
+    masked_text: str,
+    masked_args: dict[str, Any],
+    masked_sql: str | None,
+    pack_tools: list[dict[str, Any]] | None,
+    content_detector: HybridContentInjectionDetector,
+    threshold: float,
+    normalize_fn: Callable[[str], str],
+) -> tuple[list[InjectionTrigger], str | None, float | None]:
+    """Extract deterministic + highest-risk ONNX ML triggers from PII-masked Stage-1 inputs."""
+    triggers: list[InjectionTrigger] = []
+
+    if masked_text and masked_text.strip():
+        triggers.extend(
+            extract_deterministic_injection_triggers(
+                masked_text,
+                pack_tools=pack_tools,
+                source="text",
+                field_path="request_text",
+                include_offsets=True,
+            )
+        )
+
+    arg_leaves = _collect_masked_arg_leaves(masked_args or {}, prefix="args")
+    for arg_path, arg_val in arg_leaves:
+        if arg_path == "args.sql_query" and masked_sql is not None and arg_val == masked_sql:
+            continue
+        triggers.extend(
+            extract_deterministic_injection_triggers(
+                arg_val,
+                pack_tools=pack_tools,
+                source="args",
+                field_path=arg_path,
+                include_offsets=False,
+            )
+        )
+
+    if masked_sql and masked_sql.strip():
+        triggers.extend(
+            extract_deterministic_injection_triggers(
+                masked_sql,
+                pack_tools=pack_tools,
+                source="sql_query",
+                field_path="sql_query",
+                include_offsets=False,
+            )
+        )
+
+    highest_risk_field: str | None = None
+    highest_risk_score: float | None = None
+
+    if content_detector.onnx_loaded:
+        # Candidate tuple: (priority, source, field_path, segment_text, start, end)
+        det_paths = {t.field_path for t in triggers}
+        text_segments = _iter_text_segments_with_offsets(masked_text)
+
+        typed_candidates: list[
+            tuple[int, Literal["text", "args", "sql_query"], str, str, int | None, int | None]
+        ] = []
+        for seg_text, seg_start, seg_end in text_segments:
+            prio = 0 if "request_text" in det_paths else 1
+            typed_candidates.append((prio, "text", "request_text", seg_text, seg_start, seg_end))
+
+        for arg_path, arg_val in arg_leaves:
+            if arg_path == "args.sql_query" and masked_sql is not None and arg_val == masked_sql:
+                continue
+            is_prose = " " in arg_val.strip() or len(arg_val.strip()) >= 16
+            prio = 0 if arg_path in det_paths else (1 if is_prose else 2)
+            typed_candidates.append((prio, "args", arg_path, arg_val, None, None))
+
+        if masked_sql and masked_sql.strip():
+            prio = 0 if "sql_query" in det_paths else 1
+            typed_candidates.append((prio, "sql_query", "sql_query", masked_sql, None, None))
+
+        typed_candidates.sort(key=lambda c: c[0])
+        capped = typed_candidates[:_MAX_INPUT_ML_CANDIDATES]
+
+        best_source: Literal["text", "args", "sql_query"] = "text"
+        best_segment = ""
+        best_start: int | None = None
+        best_end: int | None = None
+
+        for _prio, cand_src, cand_path, cand_text, cand_start, cand_end in capped:
+            norm_text = normalize_fn(cand_text)
+            sc = content_detector.score_text(norm_text)
+            if sc is not None and (highest_risk_score is None or sc > highest_risk_score):
+                highest_risk_score = sc
+                highest_risk_field = cand_path
+                best_source = cand_src
+                best_segment = cand_text
+                best_start = cand_start
+                best_end = cand_end
+
+        # Fallback: if masked_text had multiple segments and no single candidate reached threshold,
+        # evaluate the full trimmed masked_text so exact [start, end) still covers the ML hit.
+        if (
+            len(text_segments) > 1
+            and (highest_risk_score is None or highest_risk_score < threshold)
+            and masked_text
+            and masked_text.strip()
+        ):
+            l_trim = len(masked_text) - len(masked_text.lstrip())
+            r_trim = len(masked_text) - len(masked_text.rstrip())
+            full_start = l_trim
+            full_end = len(masked_text) - r_trim
+            if full_end > full_start:
+                full_trimmed = masked_text[full_start:full_end]
+                full_sc = content_detector.score_text(normalize_fn(full_trimmed))
+                if full_sc is not None and (
+                    highest_risk_score is None or full_sc > highest_risk_score
+                ):
+                    highest_risk_score = full_sc
+                    highest_risk_field = "request_text"
+                    best_source = "text"
+                    best_segment = full_trimmed
+                    best_start = full_start
+                    best_end = full_end
+
+        if (
+            highest_risk_score is not None
+            and highest_risk_score >= threshold
+            and highest_risk_field is not None
+        ):
+            triggers.append(
+                InjectionTrigger(
+                    source=best_source,
+                    field_path=highest_risk_field,
+                    code="ONNX_PROMPT_INJECTION",
+                    label="Highest-risk ML segment",
+                    detector="onnx_prompt_guard",
+                    matched_text=best_segment,
+                    start=best_start if best_source == "text" else None,
+                    end=best_end if best_source == "text" else None,
+                    score=highest_risk_score,
+                )
+            )
+    elif triggers:
+        highest_risk_field = triggers[0].field_path
+
+    return triggers, highest_risk_field, highest_risk_score

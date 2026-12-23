@@ -192,7 +192,8 @@ def test_core_forbids_modules_pymupdf_fitz_and_onnxruntime() -> None:
 
     for py_file in _iter_production_py_files(CORE_DIR):
         for imp in _extract_imported_modules(py_file):
-            if _matches_prefix(imp, forbidden):
+            normalized = imp.lstrip(".")
+            if _matches_prefix(imp, forbidden) or _matches_prefix(normalized, forbidden):
                 violations.append(f"{py_file.relative_to(BACKEND_ROOT)}: forbidden import '{imp}'")
 
     assert not violations, "backend/core boundary violations:\n" + "\n".join(violations)
@@ -209,14 +210,18 @@ def test_packs_loader_is_stdlib_only() -> None:
 
 
 def test_packs_default_policies_contain_no_foreign_tools() -> None:
-    """Each pack's default_policy_yaml must list ONLY its own mcp_tools in taint rules (M10)."""
+    """Each pack's default_policy_yaml must list ONLY its own mcp_tools in taint and output rules (M10)."""
+    from core.envelope import PolicyConfig
     from core.packs import load_all_packs
 
     for pack_id, pack in load_all_packs().items():
         tool_names = {str(t["name"]) for t in pack["mcp_tools"]}
         policy_data = yaml.safe_load(pack["default_policy_yaml"])
-        for key in ("blocked_tools_on_taint", "staged_tools_on_taint"):
-            foreign = set(policy_data.get(key) or []) - tool_names
+        parsed_policy = PolicyConfig.model_validate(policy_data)
+        for key in ("blocked_tools_on_taint", "staged_tools_on_taint", "untrusted_output_tools"):
+            assert key in policy_data, f"Pack '{pack_id}' default_policy_yaml missing '{key}'"
+            configured_tools = set(getattr(parsed_policy, key) or [])
+            foreign = configured_tools - tool_names
             assert not foreign, f"Pack '{pack_id}' {key} contains foreign tools: {sorted(foreign)}"
 
 

@@ -1009,6 +1009,28 @@
               }
             ]
           },
+          "tool_result": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tool Result"
+          },
+          "output_scan": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ToolOutputScanOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "write_queue_item": {
             "anyOf": [
               {
@@ -1124,6 +1146,37 @@
               }
             ],
             "title": "Pdf Cache Id"
+          },
+          "highest_risk_field": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Highest Risk Field"
+          },
+          "highest_risk_score": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Highest Risk Score"
+          },
+          "injection_triggers": {
+            "items": {
+              "$ref": "#/components/schemas/InjectionTrigger"
+            },
+            "type": "array",
+            "title": "Injection Triggers"
           }
         },
         "type": "object",
@@ -1137,6 +1190,87 @@
           "detectors_active"
         ],
         "title": "IngressResponse"
+      },
+      "InjectionTrigger": {
+        "properties": {
+          "source": {
+            "type": "string",
+            "enum": [
+              "text",
+              "args",
+              "sql_query",
+              "tool_output"
+            ],
+            "title": "Source",
+            "default": "text"
+          },
+          "field_path": {
+            "type": "string",
+            "title": "Field Path",
+            "default": ""
+          },
+          "code": {
+            "type": "string",
+            "title": "Code"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "detector": {
+            "type": "string",
+            "title": "Detector"
+          },
+          "matched_text": {
+            "type": "string",
+            "title": "Matched Text"
+          },
+          "start": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Start"
+          },
+          "end": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "End"
+          },
+          "score": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Score"
+          }
+        },
+        "type": "object",
+        "required": [
+          "code",
+          "label",
+          "detector",
+          "matched_text"
+        ],
+        "title": "InjectionTrigger"
       },
       "InputSource": {
         "type": "string",
@@ -1421,7 +1555,8 @@
             "enum": [
               "text",
               "sql_query",
-              "pdf"
+              "pdf",
+              "tool_output"
             ],
             "title": "Source",
             "default": "text"
@@ -2054,6 +2189,11 @@
             "title": "Session Inherited",
             "default": false
           },
+          "tool_output_tainted": {
+            "type": "boolean",
+            "title": "Tool Output Tainted",
+            "default": false
+          },
           "content_score": {
             "anyOf": [
               {
@@ -2091,7 +2231,8 @@
           "manual_flag",
           "source_channel",
           "content_detected",
-          "session_inherited"
+          "session_inherited",
+          "tool_output"
         ],
         "title": "TaintOrigin"
       },
@@ -2152,6 +2293,146 @@
           "detail"
         ],
         "title": "TaintReason"
+      },
+      "ToolOutputScanOut": {
+        "properties": {
+          "scanned_cells": {
+            "type": "integer",
+            "title": "Scanned Cells",
+            "default": 0
+          },
+          "total_chars": {
+            "type": "integer",
+            "title": "Total Chars",
+            "default": 0
+          },
+          "max_cell_chars": {
+            "type": "integer",
+            "title": "Max Cell Chars",
+            "default": 0
+          },
+          "masked_span_count": {
+            "type": "integer",
+            "title": "Masked Span Count",
+            "default": 0
+          },
+          "escaped_literal_tokens": {
+            "type": "integer",
+            "title": "Escaped Literal Tokens",
+            "default": 0
+          },
+          "spans": {
+            "items": {
+              "$ref": "#/components/schemas/PiiSpan"
+            },
+            "type": "array",
+            "title": "Spans"
+          },
+          "content_tainted": {
+            "type": "boolean",
+            "title": "Content Tainted",
+            "default": false
+          },
+          "untrusted_tool_tainted": {
+            "type": "boolean",
+            "title": "Untrusted Tool Tainted",
+            "default": false
+          },
+          "session_tainted_by_output": {
+            "type": "boolean",
+            "title": "Session Tainted By Output",
+            "default": false
+          },
+          "content_score": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Content Score"
+          },
+          "content_detectors_active": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Content Detectors Active"
+          },
+          "action_taken": {
+            "type": "string",
+            "enum": [
+              "allow",
+              "taint_only",
+              "block"
+            ],
+            "title": "Action Taken",
+            "default": "allow"
+          },
+          "output_withheld": {
+            "type": "boolean",
+            "title": "Output Withheld",
+            "default": false
+          },
+          "block_rule_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Block Rule Id"
+          },
+          "highest_risk_field": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Highest Risk Field"
+          },
+          "highest_risk_score": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Highest Risk Score"
+          },
+          "injection_triggers": {
+            "items": {
+              "$ref": "#/components/schemas/InjectionTrigger"
+            },
+            "type": "array",
+            "title": "Injection Triggers"
+          },
+          "withheld_preview": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WithheldOutputPreviewOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "title": "ToolOutputScanOut"
       },
       "ValidationError": {
         "properties": {
@@ -2238,6 +2519,45 @@
           "head_hash"
         ],
         "title": "VerifyChainResult"
+      },
+      "WithheldOutputPreviewOut": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "sql",
+              "tool"
+            ],
+            "title": "Kind"
+          },
+          "sql_result": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SqlResultOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "tool_result": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tool Result"
+          }
+        },
+        "type": "object",
+        "required": [
+          "kind"
+        ],
+        "title": "WithheldOutputPreviewOut"
       },
       "WriteQueueItemOut": {
         "properties": {

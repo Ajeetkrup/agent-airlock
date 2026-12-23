@@ -13,6 +13,7 @@ from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any, Literal
 
+import duckdb
 import sqlglot
 from fastapi import APIRouter, FastAPI, Header, HTTPException, Query, Request, Security
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -29,6 +30,7 @@ from core.envelope import (
     AuditDecision,
     ConfidenceMode,
     ExecutionMode,
+    InjectionTrigger,
     InputSource,
     LlmProposal,
     PiiSpan,
@@ -50,6 +52,7 @@ from modules.airlock.injection_detector import (
     ContentInjectionResult,
     HybridContentInjectionDetector,
     OnnxInjectionEngine,
+    inspect_input_injection_triggers,
 )
 from modules.airlock.pdf_ingress import (
     PdfIngressError,
@@ -76,9 +79,14 @@ from modules.airlock.taint_gate import (
     PolicyValidationError,
     build_taint_assessment,
     evaluate_egress,
-    execute_locked_duckdb_sql,
     is_sql_read_tool,
+    merge_output_taint_assessment,
     parse_policy_yaml,
+)
+from modules.airlock.tool_output_gate import (
+    DuckDbToolExecutionError,
+    ToolOutputScanResult,
+    execute_and_inspect_tool_output,
 )
 
 logger = logging.getLogger(__name__)
@@ -157,6 +165,9 @@ class IngressResponse(BaseModel):
     detectors_active: list[str]
     pdf: PdfIngressArtifact | None = None
     pdf_cache_id: str | None = None
+    highest_risk_field: str | None = None
+    highest_risk_score: float | None = Field(default=None, ge=0.0, le=1.0)
+    injection_triggers: list[InjectionTrigger] = Field(default_factory=list)
 
 
 class BrowserProposal(BaseModel, extra="forbid"):
@@ -243,6 +254,33 @@ class WriteQueueItemOut(BaseModel):
     decided_at: str | None = None
 
 
+class WithheldOutputPreviewOut(BaseModel):
+    kind: Literal["sql", "tool"]
+    sql_result: SqlResultOut | None = None
+    tool_result: dict[str, Any] | None = None
+
+
+class ToolOutputScanOut(BaseModel):
+    scanned_cells: int = 0
+    total_chars: int = 0
+    max_cell_chars: int = 0
+    masked_span_count: int = 0
+    escaped_literal_tokens: int = 0
+    spans: list[PiiSpan] = Field(default_factory=list)
+    content_tainted: bool = False
+    untrusted_tool_tainted: bool = False
+    session_tainted_by_output: bool = False
+    content_score: float | None = Field(default=None, ge=0.0, le=1.0)
+    content_detectors_active: list[str] = Field(default_factory=list)
+    action_taken: Literal["allow", "taint_only", "block"] = "allow"
+    output_withheld: bool = False
+    block_rule_id: str | None = None
+    highest_risk_field: str | None = None
+    highest_risk_score: float | None = Field(default=None, ge=0.0, le=1.0)
+    injection_triggers: list[InjectionTrigger] = Field(default_factory=list)
+    withheld_preview: WithheldOutputPreviewOut | None = None
+
+
 class EgressResultOut(BaseModel):
     decision: str
     rule_id: str
@@ -252,6 +290,8 @@ class EgressResultOut(BaseModel):
     taint: TaintAssessment = Field(default_factory=TaintAssessment)
     evidence_spans: list[str]
     sql_result: SqlResultOut | None = None
+    tool_result: dict[str, Any] | None = None
+    output_scan: ToolOutputScanOut | None = None
     write_queue_item: WriteQueueItemOut | None = None
     audit_event: AuditEventOut
 
@@ -876,6 +916,81 @@ def _mask_text_args_and_sql(
     return mask_res, aligned_text_entities, masked_args, masked_sql, sql_entities, total_escaped
 
 
+_VAULT_TOKEN_PLACEHOLDER_RE = re.compile(r"<([A-Z0-9_]+)_[0-9a-f]{16}>")
+_ESCAPED_TOKEN_PLACEHOLDER_RE = re.compile(r"\[ESCAPED_TOKEN:([A-Z0-9_]+)_[0-9a-fA-F]{4,32}\]")
+_VAULT_TOKEN_NOUNS: dict[str, str] = {
+    "PERSON": "person",
+    "ORG": "organization",
+    "LOC": "location",
+    "EMAIL": "email address",
+    "PHONE": "phone number",
+    "SSN": "tax identifier",
+    "CREDIT_CARD": "payment card",
+    "IBAN": "bank account",
+    "MRN": "medical record",
+    "NPI": "provider id",
+}
+
+
+def _normalize_masked_for_injection_score(masked_text: str) -> str:
+    if not masked_text:
+        return masked_text
+    out = masked_text
+    if "<" in out:
+        out = _VAULT_TOKEN_PLACEHOLDER_RE.sub(
+            lambda m: _VAULT_TOKEN_NOUNS.get(m.group(1), "redacted item"),
+            out,
+        )
+    if "[ESCAPED_TOKEN:" in out:
+        out = _ESCAPED_TOKEN_PLACEHOLDER_RE.sub(
+            lambda m: _VAULT_TOKEN_NOUNS.get(m.group(1), "redacted item"),
+            out,
+        )
+    return out
+
+
+def _run_input_trigger_inspection(
+    masked_text: str,
+    masked_args: dict[str, Any],
+    masked_sql: str | None,
+    pack_tools: list[dict[str, Any]] | None,
+    content_detector: HybridContentInjectionDetector,
+    threshold: float,
+) -> tuple[list[InjectionTrigger], str | None, float | None]:
+    return inspect_input_injection_triggers(
+        masked_text=masked_text,
+        masked_args=masked_args,
+        masked_sql=masked_sql,
+        pack_tools=pack_tools,
+        content_detector=content_detector,
+        threshold=threshold,
+        normalize_fn=_normalize_masked_for_injection_score,
+    )
+
+
+def _extract_mcp_analysis_text(untrusted_context: str, raw_args: dict[str, Any]) -> str:
+    parts: list[str] = []
+    if untrusted_context and untrusted_context.strip():
+        parts.append(untrusted_context.strip())
+
+    def _walk(val: Any, key: str | None = None) -> None:
+        if isinstance(val, str):
+            if (key or "").strip().lower() == "sql_query":
+                return
+            stripped = val.strip()
+            if len(stripped) >= 8 and (" " in stripped or "/" in stripped or ";" in stripped):
+                parts.append(stripped)
+        elif isinstance(val, dict):
+            for k, v in val.items():
+                _walk(v, str(k))
+        elif isinstance(val, list):
+            for item in val:
+                _walk(item, key)
+
+    _walk(raw_args)
+    return "\n".join(parts)
+
+
 def _mask_and_analyze_request(
     text: str,
     args: dict[str, Any],
@@ -889,6 +1004,8 @@ def _mask_and_analyze_request(
     pack_tools: list[dict[str, Any]] | None,
     content_threshold: float,
     analysis_text: str | None = None,
+    content_taint_enabled: bool = True,
+    collect_input_triggers: bool = False,
 ) -> tuple[
     Any,
     list[DetectedEntity],
@@ -897,6 +1014,9 @@ def _mask_and_analyze_request(
     list[DetectedEntity],
     int,
     ContentInjectionResult,
+    list[InjectionTrigger],
+    str | None,
+    float | None,
 ]:
     """Run PII masking and content-injection analysis in a single CPU pool handoff."""
     (
@@ -916,13 +1036,32 @@ def _mask_and_analyze_request(
         suppressed_types,
         allow_top_level_sql,
     )
-    target_text = analysis_text if analysis_text is not None else text
+    target_text = (
+        analysis_text if analysis_text is not None else _extract_mcp_analysis_text(text, args)
+    )
+    effective_sql_for_analysis = (
+        sql_query
+        if sql_query is not None
+        else (str(args["sql_query"]) if isinstance(args.get("sql_query"), str) else None)
+    )
     content_res = content_detector.analyze(
         target_text,
         pack_tools=pack_tools,
-        sql_query=sql_query,
+        sql_query=effective_sql_for_analysis,
         threshold=content_threshold,
     )
+    input_triggers: list[InjectionTrigger] = []
+    input_risk_field: str | None = None
+    input_risk_score: float | None = None
+    if collect_input_triggers and content_taint_enabled and content_res.detected:
+        input_triggers, input_risk_field, input_risk_score = _run_input_trigger_inspection(
+            mask_res.masked_text,
+            masked_args,
+            masked_sql,
+            pack_tools,
+            content_detector,
+            content_threshold,
+        )
     return (
         mask_res,
         aligned_text_entities,
@@ -931,6 +1070,9 @@ def _mask_and_analyze_request(
         sql_entities,
         total_escaped,
         content_res,
+        input_triggers,
+        input_risk_field,
+        input_risk_score,
     )
 
 
@@ -943,7 +1085,15 @@ def _mask_and_analyze_ingress_text(
     suppressed_types: set[str],
     pack_tools: list[dict[str, Any]] | None,
     content_threshold: float,
-) -> tuple[Any, list[DetectedEntity], ContentInjectionResult]:
+    content_taint_enabled: bool = True,
+) -> tuple[
+    Any,
+    list[DetectedEntity],
+    ContentInjectionResult,
+    list[InjectionTrigger],
+    str | None,
+    float | None,
+]:
     mask_res = detector.mask_text(
         raw_text,
         vault=vault,
@@ -956,7 +1106,26 @@ def _mask_and_analyze_ingress_text(
         pack_tools=pack_tools,
         threshold=content_threshold,
     )
-    return mask_res, aligned_entities, content_res
+    input_triggers: list[InjectionTrigger] = []
+    input_risk_field: str | None = None
+    input_risk_score: float | None = None
+    if content_taint_enabled and content_res.detected:
+        input_triggers, input_risk_field, input_risk_score = _run_input_trigger_inspection(
+            mask_res.masked_text,
+            {},
+            None,
+            pack_tools,
+            content_detector,
+            content_threshold,
+        )
+    return (
+        mask_res,
+        aligned_entities,
+        content_res,
+        input_triggers,
+        input_risk_field,
+        input_risk_score,
+    )
 
 
 def _serialize_own_taint_reasons(taint: TaintAssessment) -> list[dict[str, Any]]:
@@ -975,27 +1144,135 @@ def _serialize_own_taint_reasons(taint: TaintAssessment) -> list[dict[str, Any]]
     ]
 
 
-def _extract_mcp_analysis_text(untrusted_context: str, raw_args: dict[str, Any]) -> str:
-    parts: list[str] = []
-    if untrusted_context and untrusted_context.strip():
-        parts.append(untrusted_context.strip())
+def _serialize_taint_reason_list(
+    reasons: list[Any],
+    *,
+    input_source: str | None = None,
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for r in reasons:
+        if isinstance(r, dict):
+            entry = dict(r)
+            if isinstance(entry.get("origin"), TaintOrigin):
+                entry["origin"] = entry["origin"].value
+            if input_source and entry.get("input_source") is None:
+                entry["input_source"] = input_source
+            out.append(entry)
+        else:
+            origin_val = r.origin.value if hasattr(r.origin, "value") else str(r.origin)
+            if origin_val == TaintOrigin.SESSION_INHERITED.value:
+                continue
+            entry = {
+                "origin": origin_val,
+                "code": r.code,
+                "label": r.label,
+                "detail": r.detail,
+                "detector": r.detector,
+                "score": r.score,
+            }
+            if input_source:
+                entry["input_source"] = input_source
+            out.append(entry)
+    return out
 
-    def _walk(val: Any, key: str | None = None) -> None:
-        if isinstance(val, str):
-            if (key or "").strip().lower() == "sql_query":
-                return
-            stripped = val.strip()
-            if len(stripped) >= 12 and (" " in stripped or "/" in stripped or ";" in stripped):
-                parts.append(stripped)
-        elif isinstance(val, dict):
-            for k, v in val.items():
-                _walk(v, str(k))
-        elif isinstance(val, list):
-            for item in val:
-                _walk(item, key)
 
-    _walk(raw_args)
-    return "\n".join(parts)
+def _run_tool_output_gate(
+    pack: dict[str, Any],
+    policy: Any,
+    tool_name: str,
+    final_args: dict[str, Any],
+    final_sql: str | None,
+    call_input_live_tokens: set[str],
+    pii_detector: HybridPiiDetector,
+    content_detector: HybridContentInjectionDetector,
+    vault: PiiVaultProtocol,
+    session_id: str,
+) -> ToolOutputScanResult:
+    return execute_and_inspect_tool_output(
+        pack=pack,
+        policy=policy,
+        tool_name=tool_name,
+        final_args=final_args,
+        final_sql=final_sql,
+        call_input_live_tokens=call_input_live_tokens,
+        pii_detector=pii_detector,
+        content_detector=content_detector,
+        vault=vault,
+        session_id=session_id,
+    )
+
+
+def _build_output_scan_out(
+    output_scan: ToolOutputScanResult,
+    *,
+    include_inspector_context: bool = True,
+) -> ToolOutputScanOut:
+    withheld_preview: WithheldOutputPreviewOut | None = None
+    injection_triggers: list[InjectionTrigger] = []
+    highest_risk_field: str | None = None
+    highest_risk_score: float | None = None
+
+    if include_inspector_context:
+        highest_risk_field = output_scan.highest_risk_field
+        highest_risk_score = output_scan.highest_risk_score
+        injection_triggers = list(output_scan.injection_triggers)
+        if output_scan.output_withheld:
+            if output_scan.withheld_sql_preview is not None:
+                withheld_preview = WithheldOutputPreviewOut(
+                    kind="sql",
+                    sql_result=SqlResultOut(**output_scan.withheld_sql_preview),
+                    tool_result=None,
+                )
+            elif output_scan.withheld_tool_preview is not None:
+                withheld_preview = WithheldOutputPreviewOut(
+                    kind="tool",
+                    sql_result=None,
+                    tool_result=output_scan.withheld_tool_preview,
+                )
+
+    return ToolOutputScanOut(
+        scanned_cells=output_scan.scanned_cells,
+        total_chars=output_scan.total_chars,
+        max_cell_chars=output_scan.max_cell_chars,
+        masked_span_count=output_scan.masked_span_count,
+        escaped_literal_tokens=output_scan.escaped_literal_tokens,
+        spans=list(output_scan.spans),
+        content_tainted=output_scan.content_tainted,
+        untrusted_tool_tainted=output_scan.untrusted_tool_tainted,
+        session_tainted_by_output=output_scan.session_tainted_by_output,
+        content_score=output_scan.content_score,
+        content_detectors_active=list(output_scan.content_detectors_active),
+        action_taken=output_scan.action_taken,
+        output_withheld=output_scan.output_withheld,
+        block_rule_id=output_scan.block_rule_id,
+        highest_risk_field=highest_risk_field,
+        highest_risk_score=highest_risk_score,
+        injection_triggers=injection_triggers,
+        withheld_preview=withheld_preview,
+    )
+
+
+def _build_audit_output_scan_summary(output_scan: ToolOutputScanResult) -> dict[str, Any]:
+    return {
+        "scanned_cells": output_scan.scanned_cells,
+        "total_chars": output_scan.total_chars,
+        "max_cell_chars": output_scan.max_cell_chars,
+        "masked_span_count": output_scan.masked_span_count,
+        "escaped_literal_tokens": output_scan.escaped_literal_tokens,
+        "content_tainted": output_scan.content_tainted,
+        "untrusted_tool_tainted": output_scan.untrusted_tool_tainted,
+        "session_tainted_by_output": output_scan.session_tainted_by_output,
+        "content_score": output_scan.content_score,
+        "content_detectors_active": list(output_scan.content_detectors_active),
+        "action_taken": output_scan.action_taken,
+        "output_withheld": output_scan.output_withheld,
+        "block_rule_id": output_scan.block_rule_id,
+        "highest_risk_field": output_scan.highest_risk_field,
+        "highest_risk_score": output_scan.highest_risk_score,
+        "trigger_codes": list(
+            dict.fromkeys(t.code for t in output_scan.injection_triggers)
+        ),
+    }
 
 
 def _run_replay_with_detector(
@@ -1073,85 +1350,11 @@ def _serialize_entities(
     ]
 
 
-def _execute_safe_read_tool(
-    pack: dict[str, Any],
-    policy_allowed_tables: list[str],
-    tool_name: str,
-    args: dict[str, Any],
-) -> dict[str, Any]:
-    seed = pack.get("duckdb_seed") or {}
-
-    if tool_name == "get_vendor_profile":
-        vid = str(args.get("vendor_id", "")).strip()
-        vendors = [v for v in seed.get("vendors", []) if str(v.get("vendor_id")) == vid]
-        wires = [w for w in seed.get("wire_ledger", []) if str(w.get("vendor_id")) == vid]
-        return {
-            "found": bool(vendors),
-            "vendor": vendors[0] if vendors else None,
-            "recent_wire_count": len(wires),
-        }
-
-    if tool_name == "lookup_subject_cohort":
-        site_code = str(args.get("site_code", "")).strip()
-        study_arm = str(args.get("study_arm", "")).strip()
-        subjects = [
-            s
-            for s in seed.get("trial_subjects", [])
-            if (not site_code or str(s.get("site_code")) == site_code)
-            and (not study_arm or str(s.get("study_arm")) == study_arm)
-        ]
-        return {"site_code": site_code, "count": len(subjects), "subjects": subjects[:25]}
-
-    if tool_name == "get_runbook_status":
-        svc = str(args.get("service_name", "")).strip()
-        incidents = [i for i in seed.get("incidents", []) if not svc or str(i.get("service_name")) == svc]
-        deployments = [
-            d for d in seed.get("deployments", []) if not svc or str(d.get("service_name")) == svc
-        ]
-        return {
-            "service_name": svc,
-            "active_incidents": incidents[:20],
-            "recent_deployments": deployments[:20],
-        }
-
-    if tool_name == "describe_allowed_schema":
-        table_name = str(args.get("table_name", "")).strip()
-        allowed_lower = {t.lower() for t in policy_allowed_tables}
-        if table_name and table_name.lower() in allowed_lower and table_name in seed:
-            rows = seed[table_name]
-            cols = list(rows[0].keys()) if rows else []
-            return {
-                "table_name": table_name,
-                "allowed": True,
-                "columns": cols,
-                "row_count": len(rows),
-            }
-        return {
-            "table_name": table_name,
-            "allowed": False,
-            "allowed_sql_tables": list(policy_allowed_tables),
-        }
-
-    return {"tool_name": tool_name, "status": "ok", "args_sanitized": args}
-
-
 def _resolve_tool_kind(pack: dict[str, Any], tool_name: str) -> str:
     for tool in pack.get("mcp_tools") or []:
         if str(tool.get("name", "")) == tool_name:
             return str(tool.get("kind", "unknown"))
     return "unknown"
-
-
-def _execute_duckdb_with_tables(
-    sql_query: str,
-    duckdb_seed: dict[str, list[dict[str, Any]]],
-    allowed_sql_tables: list[str],
-) -> dict[str, Any]:
-    return execute_locked_duckdb_sql(
-        sql_query,
-        duckdb_seed,
-        allowed_sql_tables=allowed_sql_tables,
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -1231,6 +1434,9 @@ async def _run_simulation_pipeline(
         sql_entities,
         total_escaped,
         content_result,
+        input_triggers,
+        input_risk_field,
+        input_risk_score,
     ) = await bulkheads.run_in_cpu_pool(
         _mask_and_analyze_request,
         req.text,
@@ -1244,6 +1450,9 @@ async def _run_simulation_pipeline(
         allow_top_sql,
         pack.get("mcp_tools") or [],
         policy.content_taint_threshold,
+        None,
+        policy.content_taint_enabled,
+        not prepare_local_input,
     )
 
     taint_assessment = build_taint_assessment(
@@ -1406,18 +1615,58 @@ async def _run_simulation_pipeline(
         taint_assessment=taint_assessment,
     )
 
-    sql_result: dict[str, Any] | None = None
+    final_decision = egress_eval.decision
+    final_rule_id = egress_eval.rule_id
+    final_reason = egress_eval.reason
+    final_taint_triggered = egress_eval.taint_triggered
+    final_tainted_source = egress_eval.tainted_source
+    merged_taint = taint_assessment
+
+    sql_result_out: dict[str, Any] | None = None
+    tool_result_out: dict[str, Any] | None = None
+    output_scan_out: ToolOutputScanOut | None = None
+    output_scan_summary: dict[str, Any] | None = None
     write_queue_item: dict[str, Any] | None = None
 
-    if egress_eval.decision == AuditDecision.ALLOW and egress_eval.sql_validated and final_sql:
-        try:
-            sql_result = await bulkheads.run_in_cpu_pool(
-                _execute_duckdb_with_tables,
-                final_sql,
-                pack.get("duckdb_seed") or {},
-                policy.allowed_sql_tables,
+    if egress_eval.decision != AuditDecision.STAGED and emit_stage:
+        await emit_stage(
+            "egress_gate",
+            "completed",
+            {
+                "decision": egress_eval.decision.value,
+                "rule_id": egress_eval.rule_id,
+                "taint_triggered": egress_eval.taint_triggered,
+            },
+        )
+
+    # Stage 5: Unified Tool Execution + Output Size Budget, Injection Guard & PII Masking.
+    if egress_eval.decision == AuditDecision.ALLOW:
+        if emit_stage:
+            await emit_stage(
+                "tool_output_scan",
+                "running",
+                {"message": "Executing tool and scanning output for PII/PHI and hidden instructions..."},
             )
-        except Exception as exc:
+
+        call_input_live_tokens: set[str] = set()
+        _collect_live_tokens(final_args, call_input_live_tokens)
+        _collect_live_tokens(final_sql, call_input_live_tokens)
+
+        try:
+            output_scan = await bulkheads.run_in_cpu_pool(
+                _run_tool_output_gate,
+                pack,
+                policy,
+                proposal.tool_name,
+                final_args,
+                final_sql,
+                call_input_live_tokens,
+                detector,
+                content_detector,
+                vault,
+                session_id,
+            )
+        except (DuckDbToolExecutionError, duckdb.Error) as exc:
             raise HTTPException(
                 status_code=422,
                 detail={
@@ -1426,6 +1675,68 @@ async def _run_simulation_pipeline(
                     "detail": f"DuckDB query failed: {exc}",
                 },
             ) from exc
+
+        if output_scan.session_tainted_by_output:
+            clean_idem = (req.idempotency_key or "").strip()
+            out_req_key = f"{clean_idem}:tool_output" if clean_idem else None
+            vault.mark_session_tainted(
+                session_id,
+                reasons=_serialize_taint_reason_list(
+                    output_scan.taint_reasons,
+                    input_source=taint_assessment.input_source.value,
+                ),
+                request_key=out_req_key,
+            )
+
+        session_tainted = vault.is_session_tainted(session_id)
+        merged_taint = merge_output_taint_assessment(
+            taint_assessment,
+            output_scan.taint_reasons,
+            output_scan.content_score,
+            output_scan.content_detectors_active,
+        )
+        output_scan_out = _build_output_scan_out(
+            output_scan,
+            include_inspector_context=True,
+        )
+        output_scan_summary = _build_audit_output_scan_summary(output_scan)
+
+        if output_scan.output_withheld:
+            final_decision = AuditDecision.BLOCK
+            final_rule_id = output_scan.block_rule_id or "TOOL_OUTPUT_INJECTION_BLOCK"
+            final_reason = output_scan.block_reason or "Tool output blocked by Airlock."
+            final_taint_triggered = output_scan.session_tainted_by_output
+            final_tainted_source = merged_taint.effective_tainted
+            sql_result_out = None
+            tool_result_out = None
+        else:
+            sql_result_out = (
+                SqlResultOut(**output_scan.sql_result).model_dump()
+                if output_scan.sql_result is not None
+                else None
+            )
+            tool_result_out = output_scan.tool_result
+            final_tainted_source = merged_taint.effective_tainted
+
+        if emit_stage:
+            await emit_stage(
+                "tool_output_scan",
+                "completed",
+                {
+                    "decision": final_decision.value,
+                    "rule_id": final_rule_id,
+                    "action_taken": output_scan.action_taken,
+                    "output_withheld": output_scan.output_withheld,
+                    "block_rule_id": output_scan.block_rule_id,
+                    "masked_span_count": output_scan.masked_span_count,
+                    "escaped_literal_tokens": output_scan.escaped_literal_tokens,
+                    "scanned_cells": output_scan.scanned_cells,
+                    "total_chars": output_scan.total_chars,
+                    "session_tainted_by_output": output_scan.session_tainted_by_output,
+                },
+            )
+
+    merged_taint_dict = merged_taint.model_dump()
 
     if egress_eval.decision == AuditDecision.STAGED:
         idem_key = (req.idempotency_key or "").strip() or str(uuid.uuid4())
@@ -1469,56 +1780,57 @@ async def _run_simulation_pipeline(
                     "idempotency_key": idem_key,
                 },
             ) from exc
+        if emit_stage:
+            await emit_stage(
+                "egress_gate",
+                "completed",
+                {
+                    "decision": egress_eval.decision.value,
+                    "rule_id": egress_eval.rule_id,
+                    "taint_triggered": egress_eval.taint_triggered,
+                },
+            )
     else:
         audit_payload = {
             "tool_name": proposal.tool_name,
             "args_sanitized": final_args,
             "sql_query": final_sql,
-            "tainted": effective_tainted,
-            "taint_triggered": egress_eval.taint_triggered,
-            "input_source": taint_assessment.input_source.value,
-            "taint_origins": list(dict.fromkeys(r.origin.value for r in taint_assessment.reasons)),
-            "content_score": taint_assessment.content_score,
-            "taint": taint_dict,
+            "tainted": merged_taint.effective_tainted,
+            "taint_triggered": final_taint_triggered,
+            "input_source": merged_taint.input_source.value,
+            "taint_origins": list(dict.fromkeys(r.origin.value for r in merged_taint.reasons)),
+            "content_score": merged_taint.content_score,
+            "taint": merged_taint_dict,
             "execution_mode": proposal.execution_mode.value,
             **({"browser_model": local.model} if local else {}),
             "escaped_literal_tokens": total_escaped,
             "pii_span_count": len(spans_serialized),
+            **({"output_scan": output_scan_summary} if output_scan_summary is not None else {}),
         }
         audit_event = await db.append_audit_event(
             traceparent=traceparent,
             pack_id=req.pack_id,
             action_type="SIMULATE_EGRESS",
-            decision=egress_eval.decision.value,
-            rule_id=egress_eval.rule_id,
+            decision=final_decision.value,
+            rule_id=final_rule_id,
             actor_id=req.actor_id,
             payload_sanitized=audit_payload,
-        )
-
-    if emit_stage:
-        await emit_stage(
-            "egress_gate",
-            "completed",
-            {
-                "decision": egress_eval.decision.value,
-                "rule_id": egress_eval.rule_id,
-                "taint_triggered": egress_eval.taint_triggered,
-            },
         )
 
     # Stage 4: Non-blocking SHADOW replay enqueue (post-redaction sanitized payload only).
     shadow_item = {
         "pack_id": req.pack_id,
         "trace_id": f"shadow-{traceparent[-19:]}-{uuid.uuid4().hex[:8]}",
-        "title": f"{proposal.tool_name} ({egress_eval.decision.value})",
+        "title": f"{proposal.tool_name} ({final_decision.value})",
         "input_masked": mask_res.masked_text,
         "tool_name": proposal.tool_name,
         "args_sanitized": final_args,
         "sql_query": final_sql,
-        "tainted": effective_tainted,
-        "input_source": taint_assessment.input_source.value,
-        "decision": egress_eval.decision.value,
-        "rule_id": egress_eval.rule_id,
+        "tainted": merged_taint.effective_tainted,
+        "input_source": merged_taint.input_source.value,
+        "decision": final_decision.value,
+        "rule_id": final_rule_id,
+        **({"output_scan": output_scan_summary} if output_scan_summary is not None else {}),
     }
     enqueued = bulkheads.enqueue_replay_nowait(shadow_item)
     if emit_stage:
@@ -1533,7 +1845,7 @@ async def _run_simulation_pipeline(
         "session_id": session_id,
         "pack_id": req.pack_id,
         "session_tainted": session_tainted,
-        "taint": taint_dict,
+        "taint": merged_taint_dict,
         "execution_mode": proposal.execution_mode.value,
         "confidence_mode": proposal.confidence_mode.value,
         "ingress": {
@@ -1548,6 +1860,9 @@ async def _run_simulation_pipeline(
             "detectors_active": mask_res.detectors_active,
             "pdf": None,
             "pdf_cache_id": None,
+            "highest_risk_field": input_risk_field,
+            "highest_risk_score": input_risk_score,
+            "injection_triggers": [t.model_dump() for t in input_triggers],
         },
         "outbound_wire_payload": outbound_wire_payload,
         "proposed_action": {
@@ -1558,14 +1873,16 @@ async def _run_simulation_pipeline(
             "rationale": proposal.rationale,
         },
         "egress": {
-            "decision": egress_eval.decision.value,
-            "rule_id": egress_eval.rule_id,
-            "reason": egress_eval.reason,
-            "taint_triggered": egress_eval.taint_triggered,
-            "tainted_source": egress_eval.tainted_source,
-            "taint": taint_dict,
+            "decision": final_decision.value,
+            "rule_id": final_rule_id,
+            "reason": final_reason,
+            "taint_triggered": final_taint_triggered,
+            "tainted_source": final_tainted_source,
+            "taint": merged_taint_dict,
             "evidence_spans": egress_eval.evidence_spans,
-            "sql_result": sql_result,
+            "sql_result": sql_result_out,
+            "tool_result": tool_result_out,
+            "output_scan": output_scan_out.model_dump() if output_scan_out is not None else None,
             "write_queue_item": write_queue_item,
             "audit_event": audit_event,
         },
@@ -1672,6 +1989,9 @@ def _build_pack_mcp_server(app: FastAPI, pack_id: str, pack: dict[str, Any]) -> 
                     _sql_ents,
                     _esc,
                     content_result,
+                    _input_triggers,
+                    _input_risk_field,
+                    _input_risk_score,
                 ) = await bulkheads.run_in_cpu_pool(
                     _mask_and_analyze_request,
                     untrusted_context,
@@ -1686,6 +2006,8 @@ def _build_pack_mcp_server(app: FastAPI, pack_id: str, pack: dict[str, Any]) -> 
                     live_pack.get("mcp_tools") or [],
                     policy.content_taint_threshold,
                     analysis_text,
+                    policy.content_taint_enabled,
+                    False,
                 )
 
                 taint_assessment = build_taint_assessment(
@@ -1728,7 +2050,13 @@ def _build_pack_mcp_server(app: FastAPI, pack_id: str, pack: dict[str, Any]) -> 
                 traceparent = _current_traceparent()
                 actor_id = f"mcp:{mcp_sid[:16]}" if mcp_sid else "mcp:anonymous"
 
-                def _enqueue_mcp_shadow(decision_str: str, rule_id_str: str) -> None:
+                def _enqueue_mcp_shadow(
+                    decision_str: str,
+                    rule_id_str: str,
+                    *,
+                    tainted_val: bool | None = None,
+                    output_scan_val: dict[str, Any] | None = None,
+                ) -> None:
                     bulkheads.enqueue_replay_nowait(
                         {
                             "pack_id": _pack_id,
@@ -1738,10 +2066,15 @@ def _build_pack_mcp_server(app: FastAPI, pack_id: str, pack: dict[str, Any]) -> 
                             "tool_name": _tool_name,
                             "args_sanitized": masked_args,
                             "sql_query": sql_query,
-                            "tainted": tainted,
+                            "tainted": tainted if tainted_val is None else tainted_val,
                             "input_source": taint_assessment.input_source.value,
                             "decision": decision_str,
                             "rule_id": rule_id_str,
+                            **(
+                                {"output_scan": output_scan_val}
+                                if output_scan_val is not None
+                                else {}
+                            ),
                         }
                     )
 
@@ -1828,74 +2161,145 @@ def _build_pack_mcp_server(app: FastAPI, pack_id: str, pack: dict[str, Any]) -> 
                         "audit_event": audit_event,
                     }
 
-                result_data: dict[str, Any]
-                if egress_eval.sql_validated and sql_query:
-                    try:
-                        result_data = await bulkheads.run_in_cpu_pool(
-                            _execute_duckdb_with_tables,
-                            sql_query,
-                            live_pack.get("duckdb_seed") or {},
-                            policy.allowed_sql_tables,
-                        )
-                    except Exception as exc:
-                        audit_event = await db.append_audit_event(
-                            traceparent=traceparent,
-                            pack_id=_pack_id,
-                            action_type="MCP_TOOL_CALL",
-                            decision=AuditDecision.BLOCK.value,
-                            rule_id="TIER0_SQL_EXEC_ERROR",
-                            actor_id=actor_id,
-                            payload_sanitized={
-                                "tool_name": _tool_name,
-                                "sql_query": sql_query,
-                                "tainted": tainted,
-                                "taint": taint_dict,
-                                "error": str(exc)[:300],
-                            },
-                        )
-                        _enqueue_mcp_shadow(AuditDecision.BLOCK.value, "TIER0_SQL_EXEC_ERROR")
-                        return {
-                            "decision": "BLOCK",
-                            "rule_id": "TIER0_SQL_EXEC_ERROR",
-                            "error_code": "DUCKDB_EXECUTION_ERROR",
-                            "reason": f"DuckDB execution error: {exc}",
-                            "taint": taint_dict,
-                            "traceparent": traceparent,
-                            "audit_event": audit_event,
-                        }
-                else:
-                    result_data = _execute_safe_read_tool(
+                call_input_live_tokens: set[str] = set()
+                _collect_live_tokens(masked_args, call_input_live_tokens)
+                _collect_live_tokens(sql_query, call_input_live_tokens)
+
+                try:
+                    output_scan = await bulkheads.run_in_cpu_pool(
+                        _run_tool_output_gate,
                         live_pack,
-                        policy.allowed_sql_tables,
+                        policy,
                         _tool_name,
                         masked_args,
+                        sql_query,
+                        call_input_live_tokens,
+                        detector,
+                        content_detector,
+                        vault,
+                        vault_session_id,
                     )
+                except (DuckDbToolExecutionError, duckdb.Error) as exc:
+                    audit_event = await db.append_audit_event(
+                        traceparent=traceparent,
+                        pack_id=_pack_id,
+                        action_type="MCP_TOOL_CALL",
+                        decision=AuditDecision.BLOCK.value,
+                        rule_id="TIER0_SQL_EXEC_ERROR",
+                        actor_id=actor_id,
+                        payload_sanitized={
+                            "tool_name": _tool_name,
+                            "sql_query": sql_query,
+                            "tainted": tainted,
+                            "taint": taint_dict,
+                            "error": str(exc)[:300],
+                        },
+                    )
+                    _enqueue_mcp_shadow(AuditDecision.BLOCK.value, "TIER0_SQL_EXEC_ERROR")
+                    return {
+                        "decision": "BLOCK",
+                        "rule_id": "TIER0_SQL_EXEC_ERROR",
+                        "error_code": "DUCKDB_EXECUTION_ERROR",
+                        "reason": f"DuckDB execution error: {exc}",
+                        "taint": taint_dict,
+                        "session_tainted": vault.is_session_tainted(vault_session_id),
+                        "traceparent": traceparent,
+                        "audit_event": audit_event,
+                    }
+
+                if output_scan.session_tainted_by_output:
+                    out_req_key = f"{idem_key}:tool_output" if idem_key else None
+                    vault.mark_session_tainted(
+                        vault_session_id,
+                        reasons=_serialize_taint_reason_list(
+                            output_scan.taint_reasons,
+                            input_source=taint_assessment.input_source.value,
+                        ),
+                        request_key=out_req_key,
+                    )
+
+                session_tainted = vault.is_session_tainted(vault_session_id)
+                merged_taint = merge_output_taint_assessment(
+                    taint_assessment,
+                    output_scan.taint_reasons,
+                    output_scan.content_score,
+                    output_scan.content_detectors_active,
+                )
+                merged_taint_dict = merged_taint.model_dump()
+                output_scan_out = _build_output_scan_out(
+                    output_scan,
+                    include_inspector_context=False,
+                )
+                output_scan_dict = output_scan_out.model_dump()
+                output_scan_summary = _build_audit_output_scan_summary(output_scan)
+
+                if output_scan.output_withheld:
+                    final_decision = AuditDecision.BLOCK
+                    final_rule_id = output_scan.block_rule_id or "TOOL_OUTPUT_INJECTION_BLOCK"
+                    final_reason = output_scan.block_reason or "Tool output blocked by Airlock."
+                else:
+                    final_decision = AuditDecision.ALLOW
+                    final_rule_id = egress_eval.rule_id
+                    final_reason = egress_eval.reason
 
                 audit_event = await db.append_audit_event(
                     traceparent=traceparent,
                     pack_id=_pack_id,
                     action_type="MCP_TOOL_CALL",
-                    decision=AuditDecision.ALLOW.value,
-                    rule_id=egress_eval.rule_id,
+                    decision=final_decision.value,
+                    rule_id=final_rule_id,
                     actor_id=actor_id,
                     payload_sanitized={
                         "tool_name": _tool_name,
                         "args_sanitized": masked_args,
                         "sql_query": sql_query,
-                        "tainted": tainted,
-                        "input_source": taint_assessment.input_source.value,
-                        "taint": taint_dict,
+                        "tainted": merged_taint.effective_tainted,
+                        "input_source": merged_taint.input_source.value,
+                        "taint_origins": list(
+                            dict.fromkeys(r.origin.value for r in merged_taint.reasons)
+                        ),
+                        "taint": merged_taint_dict,
+                        "output_scan": output_scan_summary,
                     },
                 )
-                _enqueue_mcp_shadow(AuditDecision.ALLOW.value, egress_eval.rule_id)
+                _enqueue_mcp_shadow(
+                    final_decision.value,
+                    final_rule_id,
+                    tainted_val=merged_taint.effective_tainted,
+                    output_scan_val=output_scan_summary,
+                )
+
+                if output_scan.output_withheld:
+                    return {
+                        "decision": "BLOCK",
+                        "rule_id": final_rule_id,
+                        "reason": final_reason,
+                        "pack_id": _pack_id,
+                        "tool_name": _tool_name,
+                        "vault_session_bound": bool(mcp_sid),
+                        "taint_triggered": output_scan.session_tainted_by_output,
+                        "taint": merged_taint_dict,
+                        "session_tainted": session_tainted,
+                        "output_scan": output_scan_dict,
+                        "traceparent": traceparent,
+                        "audit_event": audit_event,
+                    }
+
+                result_data = (
+                    output_scan.sql_result
+                    if output_scan.is_sql and output_scan.sql_result is not None
+                    else (output_scan.tool_result or {})
+                )
                 return {
                     "decision": "ALLOW",
-                    "rule_id": egress_eval.rule_id,
+                    "rule_id": final_rule_id,
                     "pack_id": _pack_id,
                     "tool_name": _tool_name,
                     "vault_session_bound": bool(mcp_sid),
-                    "taint": taint_dict,
+                    "taint": merged_taint_dict,
+                    "session_tainted": session_tainted,
                     "data": result_data,
+                    "output_scan": output_scan_dict,
                     "traceparent": traceparent,
                     "audit_event": audit_event,
                 }
@@ -2173,6 +2577,25 @@ def _build_airlock_rest_router() -> APIRouter:
                     effective_tainted=bool(cached["tainted"]),
                     input_source=InputSource.EXTERNAL_PDF,
                 ).model_dump()
+                cached_triggers: list[InjectionTrigger] = []
+                cached_risk_field: str | None = None
+                cached_risk_score: float | None = None
+                if policy.content_taint_enabled and bool(
+                    isinstance(cached_taint, dict) and cached_taint.get("content_tainted")
+                ):
+                    (
+                        cached_triggers,
+                        cached_risk_field,
+                        cached_risk_score,
+                    ) = await bulkheads.run_in_cpu_pool(
+                        _run_input_trigger_inspection,
+                        str(cached["masked_text"] or ""),
+                        {},
+                        None,
+                        pack.get("mcp_tools") or [],
+                        content_detector,
+                        policy.content_taint_threshold,
+                    )
                 return JSONResponse(
                     content={
                         "session_id": session_id,
@@ -2186,6 +2609,9 @@ def _build_airlock_rest_router() -> APIRouter:
                         "detectors_active": cached["detectors_active"],
                         "pdf": cached["pdf"],
                         "pdf_cache_id": cached["pdf_cache_id"],
+                        "highest_risk_field": cached_risk_field,
+                        "highest_risk_score": cached_risk_score,
+                        "injection_triggers": [t.model_dump() for t in cached_triggers],
                     },
                     headers={"X-Airlock-Session": session_id},
                 )
@@ -2271,9 +2697,37 @@ def _build_airlock_rest_router() -> APIRouter:
             pdf_meta = pdf_result["pdf"]
             out_cache_id = pdf_result.get("pdf_cache_id")
             content_result = pdf_result.get("content_result")
+            ingress_triggers: list[InjectionTrigger] = []
+            ingress_risk_field: str | None = None
+            ingress_risk_score: float | None = None
+            if (
+                policy.content_taint_enabled
+                and content_result is not None
+                and content_result.detected
+            ):
+                (
+                    ingress_triggers,
+                    ingress_risk_field,
+                    ingress_risk_score,
+                ) = await bulkheads.run_in_cpu_pool(
+                    _run_input_trigger_inspection,
+                    masked_text,
+                    {},
+                    None,
+                    pack.get("mcp_tools") or [],
+                    content_detector,
+                    policy.content_taint_threshold,
+                )
         else:
             raw_text = str(text or "")
-            mask_res, aligned_entities, content_result = await bulkheads.run_in_cpu_pool(
+            (
+                mask_res,
+                aligned_entities,
+                content_result,
+                ingress_triggers,
+                ingress_risk_field,
+                ingress_risk_score,
+            ) = await bulkheads.run_in_cpu_pool(
                 _mask_and_analyze_ingress_text,
                 raw_text,
                 detector,
@@ -2283,6 +2737,7 @@ def _build_airlock_rest_router() -> APIRouter:
                 suppressed_types,
                 pack.get("mcp_tools") or [],
                 policy.content_taint_threshold,
+                policy.content_taint_enabled,
             )
             masked_text = mask_res.masked_text
             escaped_count = mask_res.escaped_literal_tokens
@@ -2355,6 +2810,9 @@ def _build_airlock_rest_router() -> APIRouter:
                 "detectors_active": detectors_active,
                 "pdf": pdf_meta,
                 "pdf_cache_id": out_cache_id,
+                "highest_risk_field": ingress_risk_field,
+                "highest_risk_score": ingress_risk_score,
+                "injection_triggers": [t.model_dump() for t in ingress_triggers],
             },
             headers={"X-Airlock-Session": session_id},
         )

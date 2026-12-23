@@ -36,7 +36,7 @@ const views = {
   },
   replay: {
     label: "Test rules", icon: SlidersHorizontal, title: "Test changes to safety rules",
-    help: "Compare decisions on 20 saved examples. Your test won’t change the active rules.",
+    help: "Compare decisions on 21 saved examples. Your test won’t change the active rules.",
   },
 };
 

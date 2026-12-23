@@ -356,6 +356,37 @@ def build_taint_assessment(
     )
 
 
+def merge_output_taint_assessment(
+    ingress_taint: TaintAssessment,
+    output_reasons: list[TaintReason],
+    output_score: float | None = None,
+    output_detectors: list[str] | None = None,
+) -> TaintAssessment:
+    """Return a new TaintAssessment merging Stage-5 tool-output provenance without mutating Stage-1 ingress_taint."""
+    has_output_taint = bool(output_reasons)
+    scores = [s for s in (ingress_taint.content_score, output_score) if s is not None]
+    merged_score = max(scores) if scores else None
+    merged_detectors = list(
+        dict.fromkeys([*ingress_taint.content_detectors_active, *(output_detectors or [])])
+    )
+    merged_reasons = [r.model_copy(deep=True) for r in ingress_taint.reasons] + [
+        r.model_copy(update={"origin": TaintOrigin.TOOL_OUTPUT}, deep=True)
+        for r in output_reasons
+    ]
+    return TaintAssessment(
+        effective_tainted=ingress_taint.effective_tainted or has_output_taint,
+        input_source=ingress_taint.input_source,
+        manual_flag=ingress_taint.manual_flag,
+        source_tainted=ingress_taint.source_tainted,
+        content_tainted=ingress_taint.content_tainted,
+        session_inherited=ingress_taint.session_inherited,
+        tool_output_tainted=ingress_taint.tool_output_tainted or has_output_taint,
+        content_score=merged_score,
+        content_detectors_active=merged_detectors,
+        reasons=merged_reasons,
+    )
+
+
 def parse_policy_yaml(yaml_str: str) -> PolicyConfig:
     """Safely parse and validate a PolicyConfig YAML document (<= 32 KB, safe_load only)."""
     if not isinstance(yaml_str, str) or not yaml_str.strip():
@@ -657,7 +688,7 @@ def execute_locked_duckdb_sql(
                 continue
             if not rows:
                 continue
-            columns = list(rows[0].keys())
+            columns = list(dict.fromkeys(k for r in rows for k in r.keys()))
             safe_cols = [c for c in columns if _SAFE_IDENT_RE.match(c)]
             if not safe_cols:
                 continue

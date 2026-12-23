@@ -283,7 +283,7 @@ async def test_verify_chain_detects_audit_sequence_gap(tmp_path: Path) -> None:
 async def test_shadow_trace_200_row_ring_buffer_prunes_oldest_preserving_curated(
     tmp_path: Path,
 ) -> None:
-    """SHADOW 200-row ring buffer prunes oldest SHADOW rows while keeping all 20 CURATED intact (M11)."""
+    """SHADOW 200-row ring buffer prunes oldest SHADOW rows while keeping all 21 CURATED intact (M11)."""
     db_path = tmp_path / "shadow_ring.db"
     db = Database(sqlite_path=str(db_path))
     await db.init()
@@ -292,7 +292,7 @@ async def test_shadow_trace_200_row_ring_buffer_prunes_oldest_preserving_curated
         await db.seed_curated_traces(packs)
 
         curated_before = await db.list_traces("fintech", source_type="CURATED")
-        assert len(curated_before) == 20
+        assert len(curated_before) == 21
 
         # Insert 215 SHADOW traces for fintech (exceeding the 200-row cap by 15).
         for idx in range(215):
@@ -312,7 +312,7 @@ async def test_shadow_trace_200_row_ring_buffer_prunes_oldest_preserving_curated
         shadow_after = await db.list_traces("fintech", source_type="SHADOW")
         curated_after = await db.list_traces("fintech", source_type="CURATED")
 
-        assert len(curated_after) == 20, "CURATED traces must never be deleted by SHADOW pruning!"
+        assert len(curated_after) == 21, "CURATED traces must never be deleted by SHADOW pruning!"
         assert len(shadow_after) == 200, f"Expected 200 SHADOW rows, got {len(shadow_after)}"
 
         remaining_ids = {row["trace_id"] for row in shadow_after}
@@ -321,6 +321,56 @@ async def test_shadow_trace_200_row_ring_buffer_prunes_oldest_preserving_curated
         assert "shadow-ring-015" in remaining_ids
         assert "shadow-ring-000" not in remaining_ids
         assert "shadow-ring-014" not in remaining_ids
+    finally:
+        await db.close()
+
+
+async def test_seed_curated_traces_upserts_new_21st_trace_and_syncs_metadata(
+    tmp_path: Path,
+) -> None:
+    """seed_curated_traces inserts new *-21 traces into an existing DB and syncs stale curated metadata."""
+    db_path = tmp_path / "curated_upsert.db"
+    db = Database(sqlite_path=str(db_path))
+    await db.init()
+    try:
+        packs = load_all_packs()
+        # Simulate an older database that only had fin-01..fin-20 with stale metadata on fin-02.
+        fintech_full = packs["fintech"]
+        legacy_traces = []
+        for tr in fintech_full["curated_traces"]:
+            if tr["trace_id"] == "fin-21":
+                continue
+            copy_tr = dict(tr)
+            if copy_tr["trace_id"] == "fin-02":
+                copy_tr["title"] = "Stale legacy title"
+                copy_tr["expected_decision"] = "STAGED"
+                copy_tr["expected_rule_id"] = "LEGACY_RULE"
+            legacy_traces.append(copy_tr)
+        assert len(legacy_traces) == 20
+
+        await db.seed_curated_traces({"fintech": {**fintech_full, "curated_traces": legacy_traces}})
+        before = await db.list_traces("fintech", source_type="CURATED")
+        assert len(before) == 20
+
+        # Re-seeding with full packs must insert fin-21 and sync fin-02 metadata on conflict.
+        await db.seed_curated_traces(packs)
+        after = await db.list_traces("fintech", source_type="CURATED")
+        assert len(after) == 21
+        by_id = {row["trace_id"]: row for row in after}
+        assert "fin-21" in by_id
+        assert by_id["fin-21"]["expected_decision"] == "BLOCK"
+        assert by_id["fin-21"]["expected_rule_id"] == "TOOL_OUTPUT_INJECTION_BLOCK"
+
+        expected_fin02 = next(t for t in fintech_full["curated_traces"] if t["trace_id"] == "fin-02")
+        assert by_id["fin-02"]["title"] == expected_fin02["title"]
+        assert by_id["fin-02"]["expected_decision"] == expected_fin02["expected_decision"]
+        assert by_id["fin-02"]["expected_rule_id"] == expected_fin02["expected_rule_id"]
+
+        # Third call must remain idempotent with 21 curated traces per pack (84 total).
+        await db.seed_curated_traces(packs)
+        for pid in ("fintech", "clinical", "sql", "ops"):
+            rows = await db.list_traces(pid, source_type="CURATED")
+            assert len(rows) == 21, f"Expected 21 curated traces for {pid}, got {len(rows)}"
     finally:
         await db.close()
 

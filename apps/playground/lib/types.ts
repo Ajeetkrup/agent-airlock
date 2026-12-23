@@ -51,7 +51,8 @@ export type TaintOrigin =
   | "manual_flag"
   | "source_channel"
   | "content_detected"
-  | "session_inherited";
+  | "session_inherited"
+  | "tool_output";
 
 export interface TaintReason {
   origin: TaintOrigin;
@@ -70,6 +71,7 @@ export interface TaintAssessment {
   source_tainted: boolean;
   content_tainted: boolean;
   session_inherited: boolean;
+  tool_output_tainted?: boolean;
   content_score?: number | null;
   content_detectors_active?: string[];
   reasons: TaintReason[];
@@ -97,6 +99,7 @@ export interface McpToolDescriptor {
   name: string;
   kind: "read" | "bounded_write" | "destructive_write" | string;
   description: string;
+  returns_untrusted_data?: boolean;
   input_schema?: Record<string, unknown>;
   sample_args?: Record<string, unknown>;
 }
@@ -144,7 +147,7 @@ export interface PiiSpan {
   end: number;
   token: string;
   detector: string;
-  source?: "text" | "sql_query" | "pdf";
+  source?: "text" | "sql_query" | "pdf" | "tool_output";
   score?: number;
   confidence?: number;
   suppressed?: boolean;
@@ -162,6 +165,18 @@ export interface PdfIngressArtifact {
   pdf_cache_id?: string | null;
 }
 
+export interface InjectionTrigger {
+  source: "text" | "args" | "sql_query" | "tool_output" | string;
+  field_path: string;
+  code: string;
+  label: string;
+  detector: string;
+  matched_text: string;
+  start?: number | null;
+  end?: number | null;
+  score?: number | null;
+}
+
 export interface IngressResponse {
   session_id: string;
   session_tainted?: boolean;
@@ -172,9 +187,14 @@ export interface IngressResponse {
   masked_text: string;
   spans: PiiSpan[];
   detectors_active: string[];
+  highest_risk_field?: string | null;
+  highest_risk_score?: number | null;
+  injection_triggers?: InjectionTrigger[];
   pdf_cache_id?: string | null;
   pdf: PdfIngressArtifact | null;
 }
+
+export type IngressResult = IngressResponse;
 
 export interface ProposedAction {
   tool_name: string;
@@ -227,6 +247,33 @@ export interface WriteQueueItem {
   decided_at?: string | null;
 }
 
+export interface WithheldOutputPreview {
+  kind: "sql" | "tool";
+  sql_result?: SqlExecutionResult | Record<string, unknown>[] | null;
+  tool_result?: Record<string, unknown> | null;
+}
+
+export interface ToolOutputScan {
+  scanned_cells: number;
+  total_chars: number;
+  max_cell_chars: number;
+  masked_span_count: number;
+  escaped_literal_tokens: number;
+  spans?: PiiSpan[];
+  content_tainted: boolean;
+  untrusted_tool_tainted: boolean;
+  session_tainted_by_output: boolean;
+  content_score?: number | null;
+  content_detectors_active?: string[];
+  highest_risk_field?: string | null;
+  highest_risk_score?: number | null;
+  injection_triggers?: InjectionTrigger[];
+  withheld_preview?: WithheldOutputPreview | null;
+  action_taken: "allow" | "taint_only" | "block" | string;
+  output_withheld: boolean;
+  block_rule_id?: string | null;
+}
+
 export interface EgressResult {
   decision: AuditDecision;
   rule_id: string;
@@ -236,6 +283,8 @@ export interface EgressResult {
   taint?: TaintAssessment;
   evidence_spans?: string[];
   sql_result?: SqlExecutionResult | Record<string, unknown>[] | null;
+  tool_result?: Record<string, unknown> | null;
+  output_scan?: ToolOutputScan | null;
   write_queue_item?: WriteQueueItem | null;
   write_item?: WriteQueueItem | null;
   audit_event?: AuditEvent | null;

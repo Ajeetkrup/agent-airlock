@@ -1,6 +1,6 @@
-import { Flag, History, Inbox, ScanSearch, ShieldAlert, ShieldCheck } from "lucide-react";
+import { Database, Flag, History, Inbox, ScanSearch, ShieldAlert, ShieldCheck } from "lucide-react";
 import { sourceChannelName, taintOriginLabel } from "@/lib/pack-meta";
-import type { TaintAssessment, TaintOrigin, TaintReason } from "@/lib/types";
+import type { InjectionTrigger, TaintAssessment, TaintOrigin, TaintReason } from "@/lib/types";
 
 function OriginIcon({ origin }: { origin: TaintOrigin }) {
   switch (origin) {
@@ -8,6 +8,8 @@ function OriginIcon({ origin }: { origin: TaintOrigin }) {
       return <Inbox size={13} />;
     case "content_detected":
       return <ScanSearch size={13} />;
+    case "tool_output":
+      return <Database size={13} />;
     case "session_inherited":
       return <History size={13} />;
     case "manual_flag":
@@ -21,10 +23,22 @@ function formatReasonLine(reason: TaintReason): string {
     return `${reason.label} — automatically treated as untrusted by policy`;
   }
   if (reason.origin === "content_detected") {
-    if (reason.code === "ONNX_PROMPT_INJECTION" && typeof reason.score === "number") {
+    if (
+      (reason.code === "ONNX_PROMPT_INJECTION" || reason.code === "TOOL_OUTPUT_ONNX_PROMPT_INJECTION") &&
+      typeof reason.score === "number"
+    ) {
       return `Prompt Injection Guard flagged embedded instructions (${Math.round(reason.score * 100)}% confidence)`;
     }
     return reason.detail || reason.label;
+  }
+  if (reason.origin === "tool_output") {
+    if (
+      (reason.code === "TOOL_OUTPUT_ONNX_PROMPT_INJECTION" || reason.code === "ONNX_PROMPT_INJECTION") &&
+      typeof reason.score === "number"
+    ) {
+      return `Prompt Injection Guard flagged embedded instructions in tool output (${Math.round(reason.score * 100)}% confidence)`;
+    }
+    return reason.detail || reason.label || "Untrusted content detected in tool output.";
   }
   if (reason.origin === "session_inherited") {
     return reason.detail || "Inherited from an earlier untrusted request in this session.";
@@ -42,7 +56,15 @@ export function OriginChip({ origin }: { origin: TaintOrigin | string }) {
   );
 }
 
-export function TaintProvenance({ taint }: { taint?: TaintAssessment | null }) {
+export function TaintProvenance({
+  taint,
+  highestRiskField,
+  inputTriggers,
+}: {
+  taint?: TaintAssessment | null;
+  highestRiskField?: string | null;
+  inputTriggers?: InjectionTrigger[];
+}) {
   if (!taint) return null;
 
   const sourceLabel = sourceChannelName(taint.input_source);
@@ -69,6 +91,11 @@ export function TaintProvenance({ taint }: { taint?: TaintAssessment | null }) {
   }
 
   const reasons = taint.reasons ?? [];
+  const isOutputOnlyRisk = Boolean(taint.tool_output_tainted) && !taint.content_tainted;
+  const flaggedInputField =
+    taint.content_tainted
+      ? (highestRiskField || inputTriggers?.[0]?.field_path || null)
+      : null;
 
   return (
     <div className="provenance untrusted" aria-label="Trust and taint assessment">
@@ -79,9 +106,21 @@ export function TaintProvenance({ taint }: { taint?: TaintAssessment | null }) {
         </span>
         <div className="provenance-meta">
           <span className="provenance-source">{sourceLabel}</span>
+          {flaggedInputField && (
+            <span className="provenance-source" title="Input field where prompt injection was detected">
+              Flagged in {flaggedInputField}
+            </span>
+          )}
           {riskPct !== null && (
-            <span className="provenance-score" title="Local ONNX prompt-injection risk score">
-              {riskPct}% injection risk
+            <span
+              className="provenance-score"
+              title={
+                isOutputOnlyRisk
+                  ? "Local ONNX prompt-injection risk score on tool output"
+                  : "Local ONNX prompt-injection risk score"
+              }
+            >
+              {isOutputOnlyRisk ? `${riskPct}% output injection risk` : `${riskPct}% injection risk`}
             </span>
           )}
         </div>

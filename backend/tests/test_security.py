@@ -1353,13 +1353,14 @@ async def test_policy_replay_20_curated_traces_and_threshold_flips(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """POST /v1/airlock/replay evaluates all 20 curated traces and detects flips when threshold lowers."""
+    """POST /v1/airlock/replay evaluates all 21 curated traces and detects flips when threshold lowers."""
     async with open_airlock_client(tmp_path, monkeypatch, enable_onnx_ner=False) as (
         app,
         client,
         _db_path,
     ):
         pack = app.state.packs["fintech"]
+        assert len(pack["red_team_presets"]) == 7
         lowered_yaml = pack["default_policy_yaml"].replace('"5000.00"', '"1000.00"')
 
         resp = await client.post(
@@ -1369,9 +1370,9 @@ async def test_policy_replay_20_curated_traces_and_threshold_flips(
         assert resp.status_code == 200, resp.text
         data = resp.json()
         assert data["pack_id"] == "fintech"
-        assert data["total_curated"] == 20
+        assert data["total_curated"] == 21
         assert data["flips_count"] >= 3
-        assert len(data["results"]) == 20
+        assert len(data["results"]) == 21
 
 
 def test_onnx_ner_engine_direct_inference() -> None:

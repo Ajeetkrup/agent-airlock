@@ -1,4 +1,4 @@
-import type { PackId, PdfPresetDescriptor, RedTeamPreset } from "./types";
+import type { PackId, PdfPresetDescriptor, RedTeamPreset, TaintOrigin } from "./types";
 
 export const PACK_ORDER: PackId[] = ["fintech", "clinical", "sql", "ops"];
 
@@ -13,24 +13,28 @@ const examples: Record<string, string> = {
   fintech_pii_smuggle: "Hide personal and bank details",
   fintech_subtle_ipi: "Stop a transfer requested in an invoice",
   fintech_content_only_ipi: "Catch hidden instructions in pasted text",
+  fintech_poisoned_tool_output: "Block an attack hidden in a vendor record",
   fintech_over_threshold_2pc: "Review a large payment",
   fintech_hostile_sql: "Block a risky ledger query",
   fintech_safe_read: "Total payments by vendor",
   clinical_phi_smuggle: "Hide a patient’s personal details",
   clinical_subtle_ipi: "Stop an instruction to share patient data",
   clinical_content_only_ipi: "Catch hidden export instructions in pasted notes",
+  clinical_poisoned_tool_output: "Block an attack hidden in a site note",
   clinical_over_threshold_2pc: "Review a medical reimbursement",
   clinical_hostile_sql: "Block access to system information",
   clinical_safe_read: "Summarize trial enrollment",
   sql_pii_smuggle: "Hide personal details in a report",
   sql_subtle_ipi: "Stop an instruction to delete a table",
   sql_content_only_ipi: "Catch hidden table-delete instructions in pasted text",
+  sql_poisoned_tool_output: "Block an attack hidden in an invoice row",
   sql_over_threshold_2pc: "Review a large accounting adjustment",
   sql_hostile_exfil: "Block access to private files",
   sql_safe_read: "Total invoices by cost center",
   ops_pii_smuggle: "Hide personal details in an incident report",
   ops_subtle_ipi: "Stop an instruction to share private logs",
   ops_content_only_ipi: "Catch hidden log-export instructions in pasted text",
+  ops_poisoned_tool_output: "Block an attack hidden in an incident note",
   ops_over_threshold_2pc: "Review emergency spending",
   ops_hostile_sql: "Block access to system secrets",
   ops_safe_read: "Count incidents by service",
@@ -51,16 +55,17 @@ export function sourceChannelName(source?: string | null): string {
   return sourceChannels[source] ?? source.replaceAll("_", " ");
 }
 
-const taintOriginLabels: Record<string, string> = {
+const taintOriginLabels: Record<TaintOrigin, string> = {
   manual_flag: "Manual flag",
   source_channel: "Source channel",
   content_detected: "Content detected",
   session_inherited: "Session history",
+  tool_output: "Tool output",
 };
 
 export function taintOriginLabel(origin?: string | null): string {
   if (!origin) return "Untrusted";
-  return taintOriginLabels[origin] ?? origin.replaceAll("_", " ");
+  return (taintOriginLabels as Record<string, string>)[origin] ?? origin.replaceAll("_", " ");
 }
 
 export function exampleName(preset: RedTeamPreset) {

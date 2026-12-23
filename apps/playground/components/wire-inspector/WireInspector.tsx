@@ -138,8 +138,11 @@ function readArgs(text: string): Record<string, unknown> | null {
 const providers = { openai: "OpenAI", anthropic: "Anthropic (Claude)", gemini: "Google (Gemini)" };
 
 const stagesText: Record<string, string> = {
-  ingress: "Hiding personal details…", llm_proposal: "Preparing the action…",
-  egress_gate: "Checking safety rules…", replay_enqueue: "Recording the result…",
+  ingress: "Hiding personal details…",
+  llm_proposal: "Preparing the action…",
+  egress_gate: "Checking safety rules…",
+  tool_output_scan: "Checking tool output…",
+  replay_enqueue: "Recording the result…",
 };
 
 function LocalWaitTime() {
@@ -244,11 +247,23 @@ export function WireInspector({
           if (event.stage === "ingress" && (request.tainted || event.meta?.effective_tainted)) {
             onSessionTainted(true);
           }
+          if (event.stage === "tool_output_scan" && event.meta?.session_tainted_by_output) {
+            onSessionTainted(true);
+          }
         },
       });
       setLastRun({mode, summary, result, request, stages: progress});
-      if (result.session_tainted) {
-        onSessionTainted(true, result.taint?.reasons ?? result.egress.taint?.reasons);
+      const postReasons =
+        (result.taint?.reasons?.length ? result.taint.reasons : undefined) ??
+        (result.egress?.taint?.reasons?.length ? result.egress.taint.reasons : undefined) ??
+        result.ingress?.taint?.reasons;
+      if (
+        result.session_tainted ||
+        result.taint?.tool_output_tainted ||
+        result.egress?.taint?.tool_output_tainted ||
+        result.egress?.output_scan?.session_tainted_by_output
+      ) {
+        onSessionTainted(true, postReasons);
       }
       onAuditMutated();
       setRequestId(generateUuidV4());
@@ -266,7 +281,8 @@ export function WireInspector({
     currentExample?.tainted ||
     (currentExample?.input_source && currentExample.input_source !== "user_prompt") ||
     currentExample?.category === "capability_taint" ||
-    currentExample?.category === "content_injection",
+    currentExample?.category === "content_injection" ||
+    currentExample?.category === "tool_output_injection",
   );
   const exampleMatches = !edited && mode === "rules" && currentExample && (!sessionTainted || exampleStartsUntrusted);
   const previous = edited || lastRun?.mode !== mode || lastRun.result.session_id !== sessionId ||

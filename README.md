@@ -16,7 +16,7 @@ Open [Bank payments](https://agent-airlock-zeta.vercel.app/?pack=fintech) (or [l
 | Review a large payment | `STAGED` | **Review activity** shows the proposed change and the rule that put it on hold. |
 | Stop a transfer requested in an invoice | `BLOCK` | The source is an external invoice. The policy bars it from triggering `transfer_funds`. |
 
-The playground also covers patient records, database queries and service outages. **Check a PDF** previews redactions. **Test rules** compares a proposed YAML policy with the current policy on 20 saved cases per scenario without applying the change.
+The playground also covers patient records, database queries and service outages (28 built-in request examples across the four scenarios, 7 per pack). **Check a PDF** previews redactions. **Test rules** compares a proposed YAML policy with the current policy on 21 saved cases per scenario (84 total) without applying the change.
 
 **Scope** — This is a working demonstration with sample data. Approvals update the queue and audit history. They do not send money, change patient records or call a production ticketing system.
 
@@ -33,9 +33,12 @@ flowchart TD
         Inspect -->|Tool call or rules only| Gate["Policy checks"]
         Inspect -->|Masked input| Model
         Model -->|Proposal| Gate
-        Gate -->|Allowed SQL| SQL["DuckDB sample tables"]
+        Gate -->|Allowed tool or SQL| Tools["DuckDB sample tables and pack tools"]
+        Tools --> OutputGate["Stage-5 output size cap, injection scan and PII masking"]
+        OutputGate <--> Vault
+        OutputGate -->|Final decision| Audit["Hash-linked audit events"]
         Gate -->|Staged write| Queue["Review queue"]
-        Gate -->|Decision| Audit["Hash-linked audit events"]
+        Gate -->|Blocked decision| Audit
         Queue -->|Reviewer decision| Audit
     end
     Queue --> DB[("SQLite WAL or PostgreSQL")]
@@ -44,6 +47,7 @@ flowchart TD
 
 - **Input inspection.** Local ONNX models detect personal data and potential prompt injection. The gateway also checks identifier formats and remembers untrusted sources across a session. A separate process handles [PDF parsing and redaction](backend/modules/airlock/pdf_worker.py).
 - **Tool decisions.** [Policy code](backend/modules/airlock/taint_gate.py) checks the requested tool, source, decimal amounts and SQL syntax. Browser models can suggest a tool. The backend rechecks the submission using the original action fields.
+- **Stage-5 tool execution and output scanning.** Approved SQL queries and tool calls run through unified [output inspection](backend/modules/airlock/tool_output_gate.py) across REST, SSE and FastMCP. Before running ML inference, Airlock enforces an output size DoS budget (`8,192` characters per cell and `65,536` total characters, failing closed with `TOOL_OUTPUT_SIZE_EXCEEDED`). Returned cells and SQL column headers are scanned for prompt-injection directives (`TOOL_OUTPUT_INJECTION_BLOCK`, recording sticky session taint under `TaintOrigin.TOOL_OUTPUT`), and returned values undergo hybrid PII/PHI masking that preserves echoed Stage-1 live vault tokens while escaping forged `<TYPE_hex>` database tags.
 - **Concurrent requests.** [Database transactions](backend/core/db.py) pair staged changes with audit events. Reusing an idempotency key in the same scenario returns HTTP 409. Conditional updates let only one competing reviewer decision succeed.
 - **Audit verification.** Each event includes the previous event's hash. [Verify the chain](http://127.0.0.1:8000/v1/airlock/audit/verify) to check for changed or missing rows. The database also holds the chain state, so this check assumes a trusted database administrator.
 
@@ -91,9 +95,10 @@ Local verification on 21 December 2026 used Windows, Python 3.13.15, Node.js 24.
 
 | Check | Observed result |
 | --- | --- |
-| [Backend suite](backend/tests) | **71 passed** in 78.36 seconds |
-| All 24 built-in request examples, each in a fresh session | **24 matched** their expected decisions across four scenarios |
-| Audit verification after those examples and one extra invoice request | **25 rows verified**, chain valid |
+| [Backend suite](backend/tests) | **79 passed** (including [Stage-5 tool output scanning](backend/tests/test_tool_output_scanning.py)) |
+| All 28 built-in request examples (7 per scenario across 4 packs), each in a fresh session | **28 matched** their expected decisions across four scenarios |
+| Saved policy replay baselines (`21` curated cases per scenario, `84` total) | **84 matched** baseline decisions with deterministic policy-toggle flips |
+| Audit verification after all built-in examples and one extra invoice request | **29 rows verified**, chain valid |
 | Ruff and ESLint | Both passed |
 | Next.js production build | TypeScript checks passed and `out/index.html` was generated |
 

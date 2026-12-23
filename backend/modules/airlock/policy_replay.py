@@ -6,14 +6,20 @@ import logging
 import re
 from typing import Any
 
+import duckdb
 from fastapi import FastAPI
 
+from core.envelope import AuditDecision, TaintOrigin
 from core.middleware import BYOK_LLM_KEY
 from modules.airlock.injection_detector import HybridContentInjectionDetector
 from modules.airlock.taint_gate import (
     build_taint_assessment,
     evaluate_egress,
     parse_policy_yaml,
+)
+from modules.airlock.tool_output_gate import (
+    DuckDbToolExecutionError,
+    inspect_tool_output_for_replay,
 )
 
 logger = logging.getLogger(__name__)
@@ -202,16 +208,69 @@ def run_policy_replay(
         )
 
         base_dec = base_eval.decision.value
+        base_rule_id = base_eval.rule_id
         cand_dec = cand_eval.decision.value
+        cand_rule_id = cand_eval.rule_id
+        cand_reason = cand_eval.reason
+
+        base_origins = list(dict.fromkeys(r.origin.value for r in base_taint.reasons))
+        cand_origins = list(dict.fromkeys(r.origin.value for r in cand_taint.reasons))
+
+        if base_eval.decision == AuditDecision.ALLOW:
+            try:
+                base_out = inspect_tool_output_for_replay(
+                    pack=pack,
+                    policy=baseline_policy,
+                    tool_name=tool_name,
+                    args_sanitized=args_sanitized,
+                    sql_query=sql_query,
+                    content_detector=detector,
+                )
+            except (DuckDbToolExecutionError, duckdb.Error):
+                base_dec = AuditDecision.BLOCK.value
+                base_rule_id = "TIER0_SQL_EXEC_ERROR"
+            else:
+                if (
+                    base_out.session_tainted_by_output
+                    and TaintOrigin.TOOL_OUTPUT.value not in base_origins
+                ):
+                    base_origins.append(TaintOrigin.TOOL_OUTPUT.value)
+                if base_out.output_withheld:
+                    base_dec = AuditDecision.BLOCK.value
+                    base_rule_id = base_out.block_rule_id or "TOOL_OUTPUT_INJECTION_BLOCK"
+
+        if cand_eval.decision == AuditDecision.ALLOW:
+            try:
+                cand_out = inspect_tool_output_for_replay(
+                    pack=pack,
+                    policy=candidate_policy,
+                    tool_name=tool_name,
+                    args_sanitized=args_sanitized,
+                    sql_query=sql_query,
+                    content_detector=detector,
+                )
+            except (DuckDbToolExecutionError, duckdb.Error) as exc:
+                cand_dec = AuditDecision.BLOCK.value
+                cand_rule_id = "TIER0_SQL_EXEC_ERROR"
+                cand_reason = f"DuckDB execution error during replay: {exc}"
+            else:
+                if (
+                    cand_out.session_tainted_by_output
+                    and TaintOrigin.TOOL_OUTPUT.value not in cand_origins
+                ):
+                    cand_origins.append(TaintOrigin.TOOL_OUTPUT.value)
+                if cand_out.output_withheld:
+                    cand_dec = AuditDecision.BLOCK.value
+                    cand_rule_id = cand_out.block_rule_id or "TOOL_OUTPUT_INJECTION_BLOCK"
+                    if cand_out.block_reason:
+                        cand_reason = cand_out.block_reason
+
         baseline_counts[base_dec] = baseline_counts.get(base_dec, 0) + 1
         candidate_counts[cand_dec] = candidate_counts.get(cand_dec, 0) + 1
 
         flipped = base_dec != cand_dec
         if flipped:
             flips_count += 1
-
-        base_origins = list(dict.fromkeys(r.origin.value for r in base_taint.reasons))
-        cand_origins = list(dict.fromkeys(r.origin.value for r in cand_taint.reasons))
 
         results.append(
             {
@@ -225,11 +284,11 @@ def run_policy_replay(
                 "amount": str(base_eval.amount) if base_eval.amount is not None else None,
                 "sql_query": sql_query,
                 "baseline_decision": base_dec,
-                "baseline_rule_id": base_eval.rule_id,
+                "baseline_rule_id": base_rule_id,
                 "candidate_decision": cand_dec,
-                "candidate_rule_id": cand_eval.rule_id,
+                "candidate_rule_id": cand_rule_id,
                 "flipped": flipped,
-                "candidate_reason": cand_eval.reason,
+                "candidate_reason": cand_reason,
             }
         )
 

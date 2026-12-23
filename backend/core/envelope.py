@@ -65,6 +65,7 @@ class TaintOrigin(StrEnum):
     SOURCE_CHANNEL = "source_channel"
     CONTENT_DETECTED = "content_detected"
     SESSION_INHERITED = "session_inherited"
+    TOOL_OUTPUT = "tool_output"
 
 
 class TaintReason(BaseModel):
@@ -84,6 +85,7 @@ class TaintAssessment(BaseModel):
     source_tainted: bool = False
     content_tainted: bool = False
     session_inherited: bool = False
+    tool_output_tainted: bool = False
     content_score: float | None = Field(default=None, ge=0.0, le=1.0)
     content_detectors_active: list[str] = Field(default_factory=list)
     reasons: list[TaintReason] = Field(default_factory=list)
@@ -129,9 +131,21 @@ class PiiSpan(BaseModel):
     detector: str = "regex_checksum"
     score: float = Field(default=1.0, ge=0.0, le=1.0)
     suppressed: bool = False
-    source: Literal["text", "sql_query", "pdf"] = "text"
+    source: Literal["text", "sql_query", "pdf", "tool_output"] = "text"
     page_index: int | None = None
     bboxes: list[list[float]] = Field(default_factory=list)
+
+
+class InjectionTrigger(BaseModel):
+    source: Literal["text", "args", "sql_query", "tool_output"] = "text"
+    field_path: str = ""
+    code: str
+    label: str
+    detector: str
+    matched_text: str
+    start: int | None = Field(default=None, ge=0)
+    end: int | None = Field(default=None, ge=0)
+    score: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
 def _coerce_decimal(value: Any) -> Decimal | None:
@@ -173,6 +187,9 @@ class PolicyConfig(BaseModel):
     )
     content_taint_enabled: bool = True
     content_taint_threshold: float = Field(default=0.50, ge=0.0, le=1.0)
+    untrusted_output_tools: list[str] = Field(default_factory=list)
+    response_content_taint_enabled: bool = True
+    response_injection_action: Literal["block", "taint_only"] = "block"
 
     @field_validator("require_human_approval_above", mode="before")
     @classmethod
